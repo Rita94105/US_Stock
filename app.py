@@ -333,28 +333,24 @@ with tab_detail:
     c1, c2 = st.columns([3, 2])
     with c1:
         extra = st.multiselect("附加指標", EXTRA_INDICATORS, default=["RSI"])
-        st.plotly_chart(stock_chart(prices[choice], choice, p, extra), width="stretch")
+        st.plotly_chart(stock_chart(prices[choice], choice, p, extra, theme=dict(st.context.theme)), width="stretch")
     with c2:
         show_advice(choice)
 
     st.subheader("財務體質")
     with st.spinner("載入年度財報…"):
         yearly = load_statements(choice)
-    a, b, c = st.columns([2, 3, 2])
-    with a:
-        st.markdown("**客戶財務門檻檢核**")
-        st.dataframe(fund_checklist(out["all"].loc[choice], out["met"] if out["fundamentals_used"] else None, choice, t, yearly),
-                     width="stretch", hide_index=True)
-    with b:
-        st.markdown("**年度趨勢（最近 5 個會計年度）**")
-        table = format_yearly(yearly)
-        if table is None:
-            st.info("這檔股票沒有可用的年度財報資料。")
-        else:
-            st.dataframe(table, width="stretch", hide_index=True)
-    with c:
-        st.markdown("**技術面條件達成表**")
-        st.dataframe(checklist(out, choice, t), width="stretch", hide_index=True)
+    st.markdown("**客戶財務門檻檢核**")
+    st.dataframe(fund_checklist(out["all"].loc[choice], out["met"] if out["fundamentals_used"] else None, choice, t, yearly),
+                 width="stretch", hide_index=True)
+    st.markdown("**年度趨勢（最近 5 個會計年度）**")
+    table = format_yearly(yearly)
+    if table is None:
+        st.info("這檔股票沒有可用的年度財報資料。")
+    else:
+        st.dataframe(table, width="stretch", hide_index=True)
+    st.markdown("**技術面條件達成表**")
+    st.dataframe(checklist(out, choice, t), width="stretch", hide_index=True)
 
 with tab_stats:
     c1, c2 = st.columns(2)

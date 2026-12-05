@@ -62,6 +62,10 @@ def _row(item: str, value: str, threshold: str, ok: bool | None, source: str) ->
 def fund_checklist(row: pd.Series, met: pd.DataFrame | None, ticker: str, t: Thresholds,
                    yearly: pd.DataFrame | None) -> pd.DataFrame:
     """The client's financial thresholds for one stock, with the value, threshold and verdict of each."""
+    # on a fresh installation the fundamentals are not downloaded yet: add the expected columns as missing values
+    needed = ["roe", "eps_growth", "peg", "trailing_eps", "debt_to_fcf", "debt_to_equity", "gross_margin",
+              "operating_margin", "profit_margin", "trailing_pe", "forward_pe", "price_to_book", "ev_to_ebitda"]
+    row = row.reindex(list(row.index) + [c for c in needed if c not in row.index])
     rows = []
 
     # 1. ROE：客戶要求 5 年平均

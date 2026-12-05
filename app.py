@@ -2,6 +2,8 @@
 
 Run from the project folder:  streamlit run app.py
 """
+import html
+import re
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -441,15 +443,46 @@ with tab_stats:
         if view is None:
             st.info("總體面條件目前沒有作用，因為總體經濟資料無法取得。")
 
+def small_font(block: str) -> None:
+    """Render an HTML block at the same font size as the data tables (the default text is larger)."""
+    css = ("<style>.small-font, .small-font th, .small-font td, .small-font li {font-size: 0.875rem; line-height: 1.5;}"
+           ".small-font table {width: 100%; table-layout: fixed; border-collapse: collapse;}"
+           ".small-font th, .small-font td {vertical-align: top; overflow-wrap: anywhere; padding: 0.4rem 0.6rem;"
+           "border-bottom: 1px solid rgba(128, 128, 128, 0.35);}"
+           ".small-font th {font-weight: 600; border-bottom-width: 2px;}"
+           ".small-font th:first-child, .small-font td:first-child {white-space: nowrap; text-align: center;}"
+           ".small-font ul {margin: 0; padding-left: 1.2rem;} .small-font li {margin-bottom: 0.35rem;}</style>")
+    st.markdown(f"{css}<div class='small-font'>{block}</div>", unsafe_allow_html=True)
+
+
+def question_table_html() -> str:
+    head = "".join(f"<th style='width:{w}'>{h}</th>" for h, w in (("#", "5%"), ("問題", "25%"), ("為什麼問", "33%"), ("建議回答", "37%")))
+    rows = "".join(
+        f"<tr><td>{i}</td><td>{html.escape(q)}</td><td>{html.escape(why)}</td><td>{html.escape(ans)}</td></tr>"
+        for i, (q, why, ans) in enumerate(QUESTIONS, 1))
+    return f"<table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>"
+
+
+def bullet_list_html(markdown_bullets: str) -> str:
+    """'- **title**：text' lines of NOTES -> an HTML list."""
+    items = []
+    for line in markdown_bullets.strip().splitlines():
+        line = line.strip()
+        if not line.startswith("- "):
+            continue
+        body = html.escape(line[2:])
+        body = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", body)
+        items.append(f"<li>{body}</li>")
+    return "<ul>" + "".join(items) + "</ul>"
+
+
 with tab_help:
     st.subheader("需與客戶確認的規格問題")
     st.caption("「建議回答」是原型提出的建議，客戶確認後再調整系統。")
-    lines = ["| # | 問題 | 為什麼問 | 建議回答 |", "|---|---|---|---|"]
-    lines += [f"| {i} | {q} | {why} | {ans} |" for i, (q, why, ans) in enumerate(QUESTIONS, 1)]
-    st.markdown("\n".join(lines))
+    small_font(question_table_html())
     st.divider()
     st.subheader("原型與客戶定義的差異")
-    st.markdown(NOTES)
+    small_font(bullet_list_html(NOTES))
     st.divider()
     st.subheader("技術指標（客戶文件第四節）")
     st.dataframe(pd.DataFrame(HELP_TECH), width="stretch", hide_index=True)

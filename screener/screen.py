@@ -16,9 +16,10 @@ import pandas as pd
 HARD, SCORE, OFF = "硬性條件", "計分", "不使用"
 MODES = [HARD, SCORE, OFF]
 
-GROUPS = ["趨勢", "量價", "動能", "擺動", "長週期", "籌碼", "財務"]
+GROUPS = ["總體", "趨勢", "量價", "動能", "擺動", "長週期", "籌碼", "財務"]
 FUNDAMENTAL_GROUP = "財務"
-DEFAULT_WEIGHTS = {"趨勢": 25, "量價": 20, "動能": 20, "擺動": 15, "長週期": 5, "籌碼": 10, "財務": 15}
+MACRO_GROUP = "總體"
+DEFAULT_WEIGHTS = {"總體": 10, "趨勢": 25, "量價": 20, "動能": 20, "擺動": 15, "長週期": 5, "籌碼": 10, "財務": 15}
 
 
 @dataclass
@@ -61,6 +62,10 @@ def _pct(x: float) -> str:
 
 
 CONDITIONS: list[Condition] = [
+    # 總體
+    Condition("sector_favor", "所屬產業在目前景氣階段屬於順風產業（美林時鐘）", "總體", SCORE,
+              lambda s, t: s["sector_favor"] == 1,
+              lambda r, t: "順風" if r.get("sector_favor") == 1 else ("逆風" if r.get("sector_favor") == 0 else "—")),
     # 趨勢
     Condition("macd_trend", "MACD：DIF > 0 且 DIF > DEA（水上金叉）", "趨勢", HARD,
               lambda s, t: (s["dif"] > 0) & (s["dif"] > s["dea"]),
@@ -153,6 +158,10 @@ def run_screen(snap: pd.DataFrame, modes: dict[str, str], weights: dict[str, int
     if not fund_ok:
         for c in CONDITIONS:
             if c.group == FUNDAMENTAL_GROUP:
+                effective_modes[c.key] = OFF
+    if "sector_favor" not in snap.columns:  # macro data unavailable
+        for c in CONDITIONS:
+            if c.group == MACRO_GROUP:
                 effective_modes[c.key] = OFF
 
     met = pd.DataFrame({c.key: c.met(snap, t) for c in CONDITIONS if effective_modes[c.key] != OFF}, index=snap.index)

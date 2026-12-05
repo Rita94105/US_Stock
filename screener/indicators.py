@@ -124,6 +124,17 @@ def compute_indicators(df: pd.DataFrame, p: IndicatorParams) -> pd.DataFrame:
     )
     out["ao_rising"] = _bool((ao > 0) & (ao > ao.shift(1)))
     out["ema_align"] = _bool((close > e_short) & (e_short > e_mid) & (e_mid > e_long))
+
+    # extra values used by the buy/sell advice
+    prev_close = close.shift(1)
+    true_range = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    out["atr14"] = true_range.rolling(14).mean()
+    out["vol_ratio"] = volume / volume.rolling(20).mean().replace(0, np.nan)
+    gold = (dif > dea) & (dif.shift(1) <= dea.shift(1))
+    death = (dif < dea) & (dif.shift(1) >= dea.shift(1))
+    out["macd_gold_5d"] = _bool(gold.rolling(5).sum() > 0)
+    out["macd_death_5d"] = _bool(death.rolling(5).sum() > 0)
+    out["sma200"] = close.rolling(200).mean()
     return out
 
 
@@ -189,6 +200,13 @@ def build_snapshot(prices: dict[str, pd.DataFrame], p: IndicatorParams, spy: pd.
             "vp_poc": vp["poc"],
             "vp_vah": vp["vah"],
             "vp_val": vp["val"],
+            "ema_short_val": float(last["ema_short"]),
+            "ema_mid_val": float(last["ema_mid"]),
+            "atr14": float(last["atr14"]),
+            "vol_ratio": float(last["vol_ratio"]),
+            "macd_gold_5d": bool(last["macd_gold_5d"]),
+            "macd_death_5d": bool(last["macd_death_5d"]),
+            "above_sma200": float(last["close"] > last["sma200"]) if pd.notna(last["sma200"]) else np.nan,
         }
         if len(df) > lb:
             row["ret_3m"] = float(df["Close"].iloc[-1] / df["Close"].iloc[-1 - lb] - 1)

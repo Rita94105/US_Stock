@@ -107,15 +107,30 @@ def load_prices(tickers: list[str], period: str = "2y", force: bool = False, pro
     return prices
 
 
+FUND_VERSION = 2  # bump when the fetched fields change, so old cache files are discarded
 FUND_KEYS = {
     "roe": "returnOnEquity",
     "return_on_capital": "returnOnCapital",
     "debt_to_equity_raw": "debtToEquity",
     "forward_pe": "forwardPE",
+    "trailing_pe": "trailingPE",
     "trailing_eps": "trailingEps",
     "forward_eps": "forwardEps",
     "total_debt": "totalDebt",
     "free_cashflow": "freeCashflow",
+    "operating_cashflow": "operatingCashflow",
+    "gross_margin": "grossMargins",
+    "operating_margin": "operatingMargins",
+    "profit_margin": "profitMargins",
+    "revenue_growth": "revenueGrowth",
+    "earnings_growth": "earningsGrowth",
+    "price_to_book": "priceToBook",
+    "ev_to_ebitda": "enterpriseToEbitda",
+    "ev_to_sales": "enterpriseToRevenue",
+    "beta": "beta",
+    "dividend_yield": "dividendYield",
+    "market_cap": "marketCap",
+    "ebitda": "ebitda",
 }
 
 
@@ -130,6 +145,14 @@ def _fetch_fundamentals(ticker: str) -> dict:
     return row
 
 
+def fundamentals_status() -> dict:
+    """Loaded state of the cached fundamentals file, for one consistent status message in the UI."""
+    meta = _read_meta("fundamentals")
+    f = CACHE_DIR / "fundamentals.parquet"
+    loaded = f.exists() and meta.get("version") == FUND_VERSION
+    return {"loaded": loaded, "date": meta.get("date", ""), "count": meta.get("count", 0)}
+
+
 def load_fundamentals(tickers: list[str], force: bool = False, download: bool = True,
                       progress=None) -> pd.DataFrame | None:
     """Fundamental figures from Yahoo. Approximations of the client's definitions, see README.
@@ -139,7 +162,8 @@ def load_fundamentals(tickers: list[str], force: bool = False, download: bool = 
     CACHE_DIR.mkdir(exist_ok=True)
     f = CACHE_DIR / "fundamentals.parquet"
     meta = _read_meta("fundamentals")
-    if not force and f.exists() and date.today().toordinal() - date.fromisoformat(meta["date"]).toordinal() < 7:
+    if (not force and f.exists() and meta.get("version") == FUND_VERSION
+            and date.today().toordinal() - date.fromisoformat(meta["date"]).toordinal() < 7):
         return pd.read_parquet(f)
     if not download:
         return None
@@ -160,6 +184,95 @@ def load_fundamentals(tickers: list[str], force: bool = False, download: bool = 
     fund["debt_to_fcf"] = (fund["total_debt"] / fund["free_cashflow"]).where(fund["free_cashflow"] > 0)
     fund = fund.drop(columns=["debt_to_equity_raw"])
     fund.to_parquet(f)
-    _write_meta("fundamentals", {"date": date.today().isoformat(), "count": int(fund["roe"].notna().sum())})
+    _write_meta("fundamentals", {"date": date.today().isoformat(), "count": int(fund["roe"].notna().sum()), "version": FUND_VERSION})
     _progress(progress, 100, 100, "財務數據下載完成")
     return fund
+
+
+def load_statements(ticker: str, force: bool = False, max_age_days: int = 90) -> pd.DataFrame | None:
+    """Yearly income statement / balance sheet / cash flow of one ticker, as metric x fiscal-year table.
+
+    Raw numbers only; formatting lives in screener/finance.py. Returns None when Yahoo has no statements.
+    """
+    folder = CACHE_DIR / "statements"
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / f"{ticker}.csv"
+    if not force and f.exists() and date.today().toordinal() - date.fromtimestamp(f.stat().st_mtime).toordinal() < max_age_days:
+        return pd.read_csv(f, index_col=0)
+
+    def get(kind: str):
+        try:
+            stmt = getattr(yf.Ticker(ticker), kind)(freq="yearly")
+            return None if stmt is None or stmt.empty else stmt.sort_index(axis=1, ascending=False)
+        except Exception:
+            return None
+
+    income, balance, cash = get("get_income_stmt"), get("get_balance_sheet"), get("get_cashflow")
+    if income is None:
+        return None
+    table = yearly_metrics(income, balance, cash)
+    if table is None or table.empty:
+        return None
+    table.to_csv(f)
+    return table
+
+
+def _pick(stmt: pd.DataFrame | None, *names: str) -> pd.Series:
+    if stmt is None:
+        return pd.Series(dtype=float)
+    for name in names:
+        if name in stmt.index:
+            row = stmt.loc[name]
+            if isinstance(row, pd.DataFrame):
+                row = row.iloc[0]
+            return pd.to_numeric(row, errors="coerce").astype(float)
+    return pd.Series(np.nan, index=stmt.columns, dtype=float)
+
+
+def yearly_metrics(income: pd.DataFrame, balance: pd.DataFrame | None, cash: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Client's financial ratios per fiscal year (columns are ordered newest first)."""
+    revenue = _pick(income, "TotalRevenue", "OperatingRevenue")
+    gross = _pick(income, "GrossProfit")
+    operating = _pick(income, "OperatingIncome", "EBIT")
+    net_income = _pick(income, "NetIncomeCommonStockholders", "NetIncome")
+    ebit = _pick(income, "EBIT", "OperatingIncome")
+    tax = _pick(income, "TaxProvision")
+    pretax = _pick(income, "PretaxIncome")
+    ebitda = _pick(income, "EBITDA", "NormalizedEBITDA")
+    interest = _pick(income, "InterestExpense")
+    equity = _pick(balance, "StockholdersEquity", "TotalEquityGrossMinorityInterest")
+    invested = _pick(balance, "InvestedCapital")
+    debt = _pick(balance, "TotalDebt")
+    net_debt = _pick(balance, "NetDebt")
+    assets = _pick(balance, "TotalAssets")
+    liabilities = _pick(balance, "TotalLiabilitiesNetMinorityInterest")
+    ocf = _pick(cash, "OperatingCashFlow")
+    capex = _pick(cash, "CapitalExpenditure")
+    fcf = _pick(cash, "FreeCashFlow").where(lambda s: s.notna(), other=ocf + capex)  # capex is negative
+
+    def ratio(num, den, positive_only=True):
+        den = den.where(den > 0) if positive_only else den.where(den != 0)
+        return num / den
+
+    prior_equity = equity.shift(-1)
+    avg_equity = (equity + prior_equity) / 2
+    tax_rate = ratio(tax, pretax).clip(0, 0.5)
+    rows = {
+        "營收（百萬美元）": revenue / 1e6,
+        "營收成長率": revenue / revenue.shift(-1).where(revenue.shift(-1) > 0) - 1,
+        "毛利率": ratio(gross, revenue),
+        "營業利益率": ratio(operating, revenue),
+        "純益率": ratio(net_income, revenue),
+        "ROE": ratio(net_income, avg_equity),
+        "ROIC": ratio(ebit * (1 - tax_rate), invested),
+        "自由現金流（百萬美元）": fcf / 1e6,
+        "FCF 利潤率": ratio(fcf, revenue),
+        "營業現金流／淨利": ratio(ocf, net_income),
+        "總負債／自由現金流（年）": ratio(debt, fcf),
+        "負債權益比 (D/E)": ratio(debt, equity),
+        "淨負債／EBITDA": ratio(net_debt, ebitda),
+        "利息保障倍數": ratio(ebit, interest),
+        "資產負債率": ratio(liabilities, assets),
+    }
+    table = pd.DataFrame({k: v.reindex(income.columns) for k, v in rows.items()}).T
+    return table if table.notna().any().any() else None

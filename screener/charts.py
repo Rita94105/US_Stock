@@ -11,6 +11,29 @@ UP, DOWN = "#26a69a", "#ef5350"
 EXTRA_INDICATORS = ["RSI", "MFI", "KDJ", "AO", "Aroon", "Coppock"]
 LIGHT = {"bg": "#ffffff", "text": "#31333f", "grid": "#e3e3e8", "ref": "#6f7076"}
 
+# K 線週期：每一根 K 棒代表的時間、預設顯示的根數、日線轉換的方式
+TIMEFRAMES = {
+    "日線": {"rule": None, "bars": 250, "unit": "一個交易日"},
+    "週線": {"rule": "W-FRI", "bars": 250, "unit": "一週"},
+    "月線": {"rule": "ME", "bars": 120, "unit": "一個月"},
+    "季線": {"rule": "QE", "bars": 80, "unit": "一季"},
+    "年線": {"rule": "YE", "bars": 40, "unit": "一年"},
+}
+MIN_INDICATOR_BARS = 40  # fewer bars than this: candles and volume only
+
+
+def resample_bars(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+    """Daily bars -> weekly / monthly / quarterly / yearly bars."""
+    rule = TIMEFRAMES[timeframe]["rule"]
+    if rule is None:
+        return df
+    out = df.resample(rule).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+    out = out.dropna(subset=["Close"])
+    if len(out):
+        # bars are dated by the end of their period; the last (still running) period is dated by the latest trading day
+        out.index = pd.DatetimeIndex(list(out.index[:-1]) + [df.index[-1]])
+    return out
+
 
 def chart_palette(theme: dict | None) -> dict:
     """Colors matching the active Streamlit theme, so labels stay readable on the chart background."""
@@ -30,30 +53,36 @@ def _hline(fig, y, text, row, color):
                   row=row, col=1)
 
 
-def stock_chart(df: pd.DataFrame, ticker: str, p: IndicatorParams, extra: list[str], bars: int = 250,
-                theme: dict | None = None) -> go.Figure:
+def stock_chart(df: pd.DataFrame, ticker: str, p: IndicatorParams, extra: list[str], bars: int | None = None,
+                theme: dict | None = None, timeframe: str = "日線") -> go.Figure:
     pal = chart_palette(theme)
-    ind = compute_indicators(df, p)
-    vp = volume_profile(df, p.vp_lookback, p.vp_bins)
-    extra = [e for e in extra if e in EXTRA_INDICATORS]
-    rows = 3 + len(extra)
+    spec = TIMEFRAMES[timeframe]
+    bars = spec["bars"] if bars is None else bars
+    full = len(df) >= MIN_INDICATOR_BARS  # indicators need enough history
+    extra = [e for e in extra if e in EXTRA_INDICATORS] if full else []
+    ind = compute_indicators(df, p) if full else None
+    lookback = min(bars, len(df))
+    vp = volume_profile(df, lookback, p.vp_bins)
+    unit = {"日線": "日", "週線": "週", "月線": "月", "季線": "季", "年線": "年"}[timeframe]
+    rows = 2 + (1 if full else 0) + len(extra)
     fig = make_subplots(
         rows=rows, cols=1, shared_xaxes=True, vertical_spacing=0.03,
-        row_heights=[0.45, 0.12] + [0.18] * (rows - 2),
+        row_heights=([0.45, 0.12, 0.18] if full else [0.7, 0.3]) + [0.18] * len(extra),
         specs=[[{"secondary_y": True}]] + [[{}]] * (rows - 1),
     )
 
     # row 1: candles, EMA system, VWMA, volume profile (VPVR)
     fig.add_trace(go.Candlestick(x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
                                  name="K 線", increasing_line_color=UP, decreasing_line_color=DOWN), row=1, col=1)
-    fig.add_trace(go.Bar(x=vp["volume"], y=vp["price"], orientation="h", name=f"VPVR（{p.vp_lookback} 日）",
+    fig.add_trace(go.Bar(x=vp["volume"], y=vp["price"], orientation="h", name=f"VPVR（近 {lookback} {unit}）",
                          marker_color="rgba(120,140,170,0.55)", hoverinfo="skip"), row=1, col=1, secondary_y=True)
-    for col, label, color in (("ema_short", f"EMA{p.ema_short}", "#f5a623"),
-                              ("ema_mid", f"EMA{p.ema_mid}", "#2962ff"),
-                              ("ema_long", f"EMA{p.ema_long}", "#9c27b0"),
-                              ("vwma", f"VWMA{p.vwma_period}", "#00897b")):
-        fig.add_trace(go.Scatter(x=ind.index, y=ind[col], mode="lines", name=label, line=dict(width=1.3, color=color)),
-                      row=1, col=1)
+    if full:
+        for col, label, color in (("ema_short", f"EMA{p.ema_short}", "#f5a623"),
+                                  ("ema_mid", f"EMA{p.ema_mid}", "#2962ff"),
+                                  ("ema_long", f"EMA{p.ema_long}", "#9c27b0"),
+                                  ("vwma", f"VWMA{p.vwma_period}", "#00897b")):
+            fig.add_trace(go.Scatter(x=ind.index, y=ind[col], mode="lines", name=label, line=dict(width=1.3, color=color)),
+                          row=1, col=1)
     for key, label in (("vah", "VAH"), ("poc", "POC"), ("val", "VAL")):
         _hline(fig, vp[key], f"{label} {vp[key]:.2f}", 1, pal["ref"])
 
@@ -62,16 +91,18 @@ def stock_chart(df: pd.DataFrame, ticker: str, p: IndicatorParams, extra: list[s
     fig.add_trace(go.Bar(x=df.index, y=df["Volume"], name="成交量", showlegend=False,
                          marker_color=[UP if u else DOWN for u in up_day]), row=2, col=1)
 
-    # row 3: MACD
-    hist = ind["dif"] - ind["dea"]
-    fig.add_trace(go.Bar(x=ind.index, y=hist, name="DIF − DEA", showlegend=False,
-                         marker_color=[UP if v >= 0 else DOWN for v in hist]), row=3, col=1)
-    fig.add_trace(go.Scatter(x=ind.index, y=ind["dif"], name="DIF", line=dict(width=1.2, color="#2962ff")), row=3, col=1)
-    fig.add_trace(go.Scatter(x=ind.index, y=ind["dea"], name="DEA", line=dict(width=1.2, color="#f5a623")), row=3, col=1)
-    _hline(fig, 0, "0", 3, pal["ref"])
+    # row 3: MACD (only with enough history)
+    row = 3
+    if full:
+        hist = ind["dif"] - ind["dea"]
+        fig.add_trace(go.Bar(x=ind.index, y=hist, name="DIF − DEA", showlegend=False,
+                             marker_color=[UP if v >= 0 else DOWN for v in hist]), row=3, col=1)
+        fig.add_trace(go.Scatter(x=ind.index, y=ind["dif"], name="DIF", line=dict(width=1.2, color="#2962ff")), row=3, col=1)
+        fig.add_trace(go.Scatter(x=ind.index, y=ind["dea"], name="DEA", line=dict(width=1.2, color="#f5a623")), row=3, col=1)
+        _hline(fig, 0, "0", 3, pal["ref"])
+        row = 4
 
     # optional indicator rows
-    row = 4
     for name in extra:
         if name == "RSI":
             fig.add_trace(go.Scatter(x=ind.index, y=ind["rsi"], name="RSI", line=dict(width=1.4)), row=row, col=1)
@@ -111,7 +142,7 @@ def stock_chart(df: pd.DataFrame, ticker: str, p: IndicatorParams, extra: list[s
     fig.update_layout(xaxis2=dict(overlaying="x", range=[vmax * 0.6, 0], showticklabels=False, showgrid=False))
 
     fig.update_layout(
-        title=f"{ticker} ｜  EMA {p.ema_short}/{p.ema_mid}/{p.ema_long}、VWMA、VPVR 與技術指標",
+        title=f"{ticker} ｜ {timeframe} ｜ 每一根 K 棒代表{spec['unit']}",
         height=260 + 170 * (rows - 1), hovermode="x unified",
         margin=dict(l=40, r=20, t=60, b=30), paper_bgcolor=pal["bg"], plot_bgcolor=pal["bg"],
         font=dict(color=pal["text"], size=12),

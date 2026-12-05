@@ -11,8 +11,8 @@ import pandas as pd
 import streamlit as st
 
 from screener.advice import STOP_METHODS, AdviceParams, advise, advise_all
-from screener.charts import EXTRA_INDICATORS, stock_chart
-from screener.data import BENCHMARK, fundamentals_status, load_fundamentals, load_prices, load_statements, load_universe
+from screener.charts import EXTRA_INDICATORS, MIN_INDICATOR_BARS, TIMEFRAMES, stock_chart
+from screener.data import BENCHMARK, fundamentals_status, load_bars, load_fundamentals, load_prices, load_statements, load_universe
 from screener.finance import format_yearly, fund_checklist
 from screener.indicators import IndicatorParams, build_snapshot
 from screener.market import STAGE_SECTORS, VERDICT_ICON, assess_market, load_macro, load_vix
@@ -62,6 +62,58 @@ HELP_FIN = [
     {"名詞": "營業現金流／淨利", "白話說明": "帳面獲利中真正收到現金的比例，大於 1 代表獲利品質良好。"},
     {"名詞": "利息保障倍數", "白話說明": "獲利是利息支出的幾倍，倍數越高越有能力付息。"},
     {"名詞": "美林時鐘", "白話說明": "依據經濟成長與通膨把景氣分成復甦、過熱、停滯性通膨、衰退四階段，各階段表現較好的產業不同。"},
+]
+
+# 需與客戶確認的規格問題；「建議回答」是原型的建議，不是客戶的決定
+QUESTIONS = [
+    ("所有條件必須同時成立，還是可有優先順序？",
+     "實測全部條件同時成立時，S&P 500 只剩 0 檔，選不出 10–15 檔。",
+     "少數必要條件用來過濾，其餘條件用來計分排名（原型目前的做法）。"),
+    ("財務面和技術面哪個優先？各占多少比重？",
+     "財務門檻偏向便宜的價值股，技術條件偏向已經上漲的強勢股，兩者同時要求會互相抵銷。",
+     "技術面約 70%，用來決定進場時機；財務面約 30%，用來排除體質差的公司。偏長線投資可改為各半。"),
+    ("賣出規則是什麼？",
+     "文件只有進場條件，沒有出場與停損，系統無法給出完整的操作建議。",
+     "出現 2 個以上轉弱訊號就賣出；停損以跌破 EMA60 或 2 倍 ATR 為準。"),
+    ("每檔股票占總資金多少比例？總共持有幾檔？多久重新篩選一次？",
+     "沒有資金配置規則，就無法評估風險與報酬。",
+     "持有 10–15 檔、每檔約 7–10%；每週重新篩選，每天監控轉弱訊號。"),
+    ("每個指標的參數是多少？",
+     "文件只說「通常基於日 K 線」，沒有指定參數，而不同參數的結果差異很大。",
+     "先用業界慣用參數（RSI 14、MACD 12/26/9、Aroon 25、VWMA 20、AO 5/34），之後用回測調整。"),
+    ("趨勢指標要看日線還是週線？",
+     "文件寫「周／日線級別」，但沒有說明哪一個指標用哪一種。",
+     "週線判斷大趨勢，日線決定進場時機。"),
+    ("「預計淨利增速」怎麼定義？上限是多少？",
+     "文件只寫到「15%≤G≤」，上限被截斷；資料源多數只提供預估 EPS（每股盈餘），不一定有淨利。",
+     "用分析師預估的下一年度 EPS 成長率，範圍 15%–50%；過高的預估通常不可靠。"),
+    ("PEG 要怎麼計算？",
+     "不同算法的 PEG 差很多，而且獲利基期很低時會失真。",
+     "預估本益比除以預估成長率，並排除 EPS 低於 2 美元的公司。"),
+    ("淨值為負的公司（例如大量買回庫藏股的 Apple）要怎麼計算 ROE？",
+     "淨值為負時 ROE 沒有意義。",
+     "這類公司改用 ROIC 判斷。"),
+    ("負債權益比 ≤ 0.5 是否要按產業調整？",
+     "金融業、公用事業、REITs 本來就是高槓桿；實測公用事業 0%、REITs 10% 能通過，能源業則有 62%。",
+     "按產業設定不同門檻，或金融業與 REITs 不適用這一條。"),
+    ("總體經濟指標會如何改變選股結果？",
+     "文件只列出要追蹤的指標，沒有寫對應的規則，例如升息時要調整什麼。",
+     "順風時正常選股；中性時持股五到七成；逆風時只保留分數最高的股票並降低持股。"),
+    ("護城河、市場規模、市占率的資料從哪裡取得？",
+     "這些是定性資料，沒有免費的結構化來源。",
+     "先由人工在系統內評分（1–5 分），之後再評估用 AI 從年報整理。"),
+    ("VPVR 的「可視範圍」要取多長時間？支撐看 POC 還是 VAL？",
+     "可視範圍會隨圖表縮放而改變，系統需要固定的天數才有一致的標準。",
+     "固定取 252 個交易日，支撐看 VAL。"),
+    ("Coppock 曲線要用日線還是原始設計的月線？",
+     "它原本是抓長期底部的月線指標，套用在個股日線會有很多假訊號。",
+     "使用週線或月線，用來確認大趨勢，不用於短線進出。"),
+    ("驗收標準是什麼？",
+     "沒有標準就無法判斷系統是否有效，也無法決定參數怎麼調整。",
+     "以 3–5 年回測，報酬優於 SPY、最大下跌幅度小於 SPY，且換手率在可接受範圍內。"),
+    ("可接受的資料費用預算是多少？需要多即時的資料？",
+     "免費資料（Yahoo）不保證穩定且有延遲；付費資料源每月數十到數百美元。",
+     "原型階段用免費資料；正式上線時，若只需要收盤後的數據，每月數十美元的資料源就足夠。"),
 ]
 
 NOTES = """
@@ -129,39 +181,22 @@ def show_advice(tk: str) -> dict:
     icon = ADVICE_ICON.get(a["action"], "")
     level = f"（{a['level']}）" if a["level"] != "—" else ""
     st.markdown(f"### {icon} 建議：{a['action']}{level}")
-    st.write(a["headline"])
-
-    support = row["vp_poc"] if t.support == "POC" else row["vp_val"]
-    levels = pd.DataFrame({
-        "參考價位": ["現價", f"籌碼峰支撐（{t.support}）", "VWMA", f"EMA{p.ema_short}", f"EMA{p.ema_mid}", f"停損參考（{ap.stop_method}）"],
-        "價格": [row["close"], support, row["vwma"], row["ema_short_val"], row["ema_mid_val"], a["stop"]],
-        "距現價": [f"{(v / row['close'] - 1) * 100:+.1f}%" if pd.notna(v) else "—" for v in
-                 [row["close"], support, row["vwma"], row["ema_short_val"], row["ema_mid_val"], a["stop"]]],
-    })
-    st.dataframe(levels, width="stretch", hide_index=True,
-                 column_config={"價格": st.column_config.NumberColumn(format="%.2f")})
-
-    left, right = st.columns(2)
-    with left:
-        st.markdown(f"**轉強訊號（{len(a['buys'])}）**")
-        for s in a["buys"]:
-            st.markdown(f"- {s}")
-        if not a["buys"]:
-            st.caption("目前沒有轉強訊號。")
-    with right:
-        st.markdown(f"**轉弱訊號（{len(a['sells'])}）**")
-        for s in a["sells"]:
-            st.markdown(f"- {s}")
-        if not a["sells"]:
-            st.caption("目前沒有轉弱訊號。")
-    if a["notes"]:
-        st.markdown("**其他提醒**")
-        for s in a["notes"]:
-            st.markdown(f"- {s}")
-    if a["unmet_hard"]:
-        st.markdown("**尚未通過的必要條件**")
-        for s in a["unmet_hard"]:
-            st.markdown(f"- {s}")
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        st.write(a["headline"])
+        if a["notes"]:
+            st.markdown("**其他提醒**")
+            for s in a["notes"]:
+                st.markdown(f"- {s}")
+    with c2:
+        support = row["vp_poc"] if t.support == "POC" else row["vp_val"]
+        values = [row["close"], support, row["vwma"], row["ema_short_val"], row["ema_mid_val"], a["stop"]]
+        levels = pd.DataFrame({
+            "參考價位": ["現價", f"籌碼峰支撐（{t.support}）", "VWMA", f"EMA{p.ema_short}", f"EMA{p.ema_mid}", f"停損參考（{ap.stop_method}）"],
+            "價格": [f"{v:,.2f}" if pd.notna(v) else "—" for v in values],
+            "距現價": [f"{(v / row['close'] - 1) * 100:+.1f}%" if pd.notna(v) else "—" for v in values],
+        })
+        st.table(levels)
     return a
 
 
@@ -330,27 +365,58 @@ with tab_detail:
     ordered = list(picked.index) + [tk for tk in out["all"].index if tk not in picked.index]
     names = {tk: f"{tk} ｜ {universe.set_index('ticker')['name'].get(tk, '')}" for tk in ordered}
     choice = st.selectbox("選擇股票", ordered, format_func=lambda tk: names.get(tk, tk))
-    c1, c2 = st.columns([3, 2])
-    with c1:
+
+    # 1. conclusion first
+    a = show_advice(choice)
+
+    # 2. full-width chart with a timeframe selector
+    timeframe = st.radio("K 線週期", list(TIMEFRAMES), horizontal=True)
+    with st.spinner(f"載入 {choice} 的{timeframe}資料…"):
+        bars = load_bars(choice, timeframe, prices[choice])
+    if bars is None or bars.empty:
+        st.warning("這檔股票沒有可用的價格資料。")
+    else:
+        shown = bars.tail(TIMEFRAMES[timeframe]["bars"])
+        st.caption(
+            f"{timeframe}：每一根 K 棒代表{TIMEFRAMES[timeframe]['unit']}，顯示最近 {len(shown)} 根"
+            f"（{shown.index[0].date()} ～ {shown.index[-1].date()}）。選股與買賣建議皆以日線計算。")
+        if len(bars) < MIN_INDICATOR_BARS:
+            st.caption(f"{timeframe}的資料只有 {len(bars)} 根，不足以計算技術指標，僅顯示 K 線與成交量。")
         extra = st.multiselect("附加指標", EXTRA_INDICATORS, default=["RSI"])
-        st.plotly_chart(stock_chart(prices[choice], choice, p, extra, theme=dict(st.context.theme)), width="stretch")
-    with c2:
-        show_advice(choice)
+        st.plotly_chart(stock_chart(bars, choice, p, extra, theme=dict(st.context.theme), timeframe=timeframe), width="stretch")
+
+    # 3. the signals behind the advice
+    left, right = st.columns(2)
+    with left:
+        st.markdown(f"**轉強訊號（{len(a['buys'])}）**")
+        for s in a["buys"]:
+            st.markdown(f"- {s}")
+        if not a["buys"]:
+            st.caption("目前沒有轉強訊號。")
+    with right:
+        st.markdown(f"**轉弱訊號（{len(a['sells'])}）**")
+        for s in a["sells"]:
+            st.markdown(f"- {s}")
+        if not a["sells"]:
+            st.caption("目前沒有轉弱訊號。")
+    if a["unmet_hard"]:
+        st.markdown("**尚未通過的必要條件**")
+        for s in a["unmet_hard"]:
+            st.markdown(f"- {s}")
 
     st.subheader("財務體質")
     with st.spinner("載入年度財報…"):
         yearly = load_statements(choice)
     st.markdown("**客戶財務門檻檢核**")
-    st.dataframe(fund_checklist(out["all"].loc[choice], out["met"] if out["fundamentals_used"] else None, choice, t, yearly),
-                 width="stretch", hide_index=True)
+    st.table(fund_checklist(out["all"].loc[choice], out["met"] if out["fundamentals_used"] else None, choice, t, yearly))
     st.markdown("**年度趨勢（最近 5 個會計年度）**")
     table = format_yearly(yearly)
     if table is None:
         st.info("這檔股票沒有可用的年度財報資料。")
     else:
-        st.dataframe(table, width="stretch", hide_index=True)
+        st.table(table)
     st.markdown("**技術面條件達成表**")
-    st.dataframe(checklist(out, choice, t), width="stretch", hide_index=True)
+    st.table(checklist(out, choice, t))
 
 with tab_stats:
     c1, c2 = st.columns(2)
@@ -376,9 +442,16 @@ with tab_stats:
             st.info("總體面條件目前沒有作用，因為總體經濟資料無法取得。")
 
 with tab_help:
+    st.subheader("需與客戶確認的規格問題")
+    st.caption("「建議回答」是原型提出的建議，客戶確認後再調整系統。")
+    lines = ["| # | 問題 | 為什麼問 | 建議回答 |", "|---|---|---|---|"]
+    lines += [f"| {i} | {q} | {why} | {ans} |" for i, (q, why, ans) in enumerate(QUESTIONS, 1)]
+    st.markdown("\n".join(lines))
+    st.divider()
+    st.subheader("原型與客戶定義的差異")
+    st.markdown(NOTES)
+    st.divider()
     st.subheader("技術指標（客戶文件第四節）")
     st.dataframe(pd.DataFrame(HELP_TECH), width="stretch", hide_index=True)
     st.subheader("財務與總體名詞")
     st.dataframe(pd.DataFrame(HELP_FIN), width="stretch", hide_index=True)
-    st.subheader("原型與客戶定義的差異")
-    st.markdown(NOTES)

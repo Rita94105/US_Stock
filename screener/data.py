@@ -145,6 +145,44 @@ def _fetch_fundamentals(ticker: str) -> dict:
     return row
 
 
+def _fresh_today(f: Path) -> bool:
+    return f.exists() and date.fromtimestamp(f.stat().st_mtime) == date.today()
+
+
+def load_history(ticker: str, force: bool = False) -> pd.DataFrame | None:
+    """All available daily history of one ticker; weekly/monthly/yearly charts need more than two years."""
+    folder = CACHE_DIR / "history"
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / f"{ticker}.csv"
+    try:
+        if not force and _fresh_today(f):
+            df = pd.read_csv(f, index_col=0, parse_dates=True)
+            if len(df):
+                return df[OHLCV]
+        df = yf.download(ticker, period="max", auto_adjust=True, progress=False, threads=False)
+        if df is None or df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df[OHLCV].dropna(subset=["Close"])
+        if not len(df):
+            return None
+        df.to_csv(f)
+        return df
+    except Exception:
+        return None
+
+
+def load_bars(ticker: str, timeframe: str, daily: pd.DataFrame) -> pd.DataFrame | None:
+    """Bars of one ticker at the requested chart timeframe (see screener.charts.TIMEFRAMES)."""
+    from .charts import TIMEFRAMES, resample_bars
+
+    if TIMEFRAMES[timeframe]["rule"] is None:
+        return daily
+    history = load_history(ticker)
+    return resample_bars(history if history is not None else daily, timeframe)
+
+
 def fundamentals_status() -> dict:
     """Loaded state of the cached fundamentals file, for one consistent status message in the UI."""
     meta = _read_meta("fundamentals")

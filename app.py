@@ -19,6 +19,7 @@ from screener.advice import STOP_METHODS, AdviceParams, advise, advise_all
 from screener.backtest_data import fetch_sp500_history
 from screener.charts import EXTRA_INDICATORS, MIN_INDICATOR_BARS, TIMEFRAMES, stock_chart
 from screener.data import BENCHMARK, fundamentals_status, load_bars, load_fundamentals, load_prices, load_statements, load_universe
+from screener.display import display_frame
 from screener.finance import format_yearly, fund_checklist
 from screener.indicators import IndicatorParams, build_snapshot
 from screener.market import STAGE_SECTORS, VERDICT_ICON, assess_market, load_macro, load_vix
@@ -75,13 +76,8 @@ HELP_FIN = [
 
 FUND_COLS = ["roe", "return_on_capital", "eps_growth", "peg", "trailing_eps", "debt_to_fcf", "debt_to_equity", "forward_pe",
              "trailing_pe", "gross_margin", "operating_margin", "profit_margin", "revenue_growth", "price_to_book", "ev_to_ebitda"]
-VALUE_COLS = {
-    "close": ("收盤價", 2), "rsi": ("RSI", 1), "mfi": ("MFI", 1), "aroon_up": ("Aroon-Up", 0), "aroon_down": ("Aroon-Down", 0),
-    "dif": ("MACD DIF", 2), "dea": ("MACD DEA", 2), "ao": ("AO", 2), "coppock": ("Coppock", 1),
-    "ret_3m": ("3 個月報酬", "percent"), "rs_3m": ("3 個月相對 SPY", "percent"),
-    "roe": ("ROE", "percent"), "eps_growth": ("預估 EPS 成長率", "percent"), "peg": ("PEG", 2),
-    "debt_to_fcf": ("總負債／自由現金流", 1), "debt_to_equity": ("負債權益比", 2), "forward_pe": ("預估本益比", 1),
-}
+
+
 ADVICE_ICON = {"買進": "🟢", "觀望": "🟡", "賣出／減碼": "🔴"}
 
 # --------------------------------------------------------------------------- backtest summary (source: CLIENT_REPORT_BACKTEST.md)
@@ -198,48 +194,6 @@ BT_LIMITS = [
     "**建議：** 不要依照目前的規則實際買賣；請先確認上述待決問題；若要修改策略，需使用 2019 年以前的資料或模擬交易的新資料驗證，"
     "避免在同一批資料上反覆調整。",
 ]
-
-
-def fmt(col: str, fmt_type, v) -> str:
-    if v is None or pd.isna(v):
-        return "—"
-    return f"{v * 100:.1f}%" if fmt_type == "percent" else f"{round(v, fmt_type):,}"
-
-
-def display_frame(frame: pd.DataFrame, advice: pd.DataFrame | None) -> pd.DataFrame:
-    d = pd.DataFrame(index=frame.index)
-    if "rank" in frame:
-        d["排名"] = frame["rank"]
-    d["代碼"] = frame.index
-    d["公司"] = frame["name"]
-    sector = frame["sector"].fillna("")
-    if "sector_favor" in frame:
-        tilt = frame["sector_favor"].map(lambda v: "" if pd.isna(v) else ("（順風）" if v == 1 else "（逆風）"))
-        d["產業"] = sector + tilt
-    else:
-        d["產業"] = sector
-    if advice is not None:
-        a = advice.loc[frame.index]
-        d["建議"] = a["advice"] + a["advice_level"].map(lambda v: f"（{v}）" if v != "—" else "")
-        d["轉弱訊號"] = a["sell_signals"].astype(int).astype(str)
-        d["籌碼峰支撐（參考）" if STRICT else "停損參考"] = [fmt("x", 2, v) for v in a["stop_ref"]]
-    d["總分"] = frame["score"].map(lambda v: "—" if pd.isna(v) else int(round(v)))
-    if STRICT:
-        d["必要條件"] = frame["hard_met"].astype(str) + "/" + frame["hard_total"].astype(str)
-    else:
-        d["硬性條件"] = frame["hard_met"].astype(str) + "/" + frame["hard_total"].astype(str)
-        d["計分條件"] = frame["score_met"].astype(str) + "/" + frame["score_total"].astype(str)
-    for col, (label, fmt_type) in VALUE_COLS.items():
-        if col in frame and not (STRICT and col in ("roe", "eps_growth", "peg", "debt_to_fcf", "debt_to_equity")):
-            d[label] = [fmt(col, fmt_type, v) for v in frame[col]]
-    if STRICT:
-        sec = {"sec_roe": ("5 年平均 ROE（SEC）", "percent"), "sec_roic": ("ROIC（SEC）", "percent"),
-               "sec_debt_fcf": ("總債務／自由現金流（SEC）", 1), "sec_de": ("負債權益比（SEC）", 2),
-               "sec_ocf_ni": ("營業現金流／淨利（SEC）", 2), "eps_growth": ("預估 EPS 成長率", "percent"), "peg": ("PEG", 2)}
-        for col, (label, fmt_type) in sec.items():
-            if col in frame:
-                d[label] = [fmt(col, fmt_type, v) for v in frame[col]]
-    return d.reset_index(drop=True)
 
 
 def show_advice(tk: str) -> dict:
@@ -534,7 +488,7 @@ with tab_market:
             st.write("、".join(sorted(view.favor_sectors)))
             counts = snapshot.assign(favor=snapshot["sector"].isin(view.favor_sectors)).groupby(["sector", "favor"]).size()
             table = counts.rename("檔數").reset_index()
-            table["產業順逆風"] = table["favor"].map({True: "順風", False: "逆風"})
+            table["產業順逆風"] = ["順風" if bool(v) else "逆風" for v in table["favor"]]
             st.dataframe(table.drop(columns="favor").pivot(index="sector", columns="產業順逆風", values="檔數").fillna(0).astype(int)
                          .reset_index(), width="stretch", hide_index=True)
         st.caption("順風／中性／逆風的門檻、建議持股比例與各階段的順風產業，皆為原型預設；客戶文件只列出要追蹤的指標，尚未提供判斷規則。")
@@ -551,11 +505,11 @@ with tab_result:
     else:
         st.success(f"通過全部硬性條件並完成排名，共列出 {len(picked)} 檔。")
         st.subheader("選股結果")
-    st.dataframe(display_frame(picked, advice), width="stretch", hide_index=True)
+    st.dataframe(display_frame(picked, advice, STRICT), width="stretch", hide_index=True)
     st.download_button("下載 CSV", picked.join(advice).to_csv().encode("utf-8"), file_name="screen_result.csv", mime="text/csv")
     if len(out["alternates"]):
         st.subheader("備選：符合全部技術面條件，但有財務門檻未通過" if STRICT else "備選：只差一項硬性條件")
-        st.dataframe(display_frame(out["alternates"], advice), width="stretch", hide_index=True)
+        st.dataframe(display_frame(out["alternates"], advice, STRICT), width="stretch", hide_index=True)
     st.caption("文件嚴格版不使用停損；「轉弱訊號」欄位是最新交易日出現的文件賣出訊號個數。" if STRICT
                else "「建議」欄位的規則見「指標說明」分頁；停損僅為參考價位，非即時停損監控。")
 

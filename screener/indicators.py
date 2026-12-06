@@ -49,19 +49,14 @@ def _wilder_rsi(close: pd.Series, n: int) -> pd.Series:
     return 100 - 100 / (1 + gain / loss)
 
 
-def compute_indicators(df: pd.DataFrame, p: IndicatorParams) -> pd.DataFrame:
-    """Return every indicator as a column aligned with the price bars."""
+def compute_daily_indicators(df: pd.DataFrame, p: IndicatorParams) -> pd.DataFrame:
+    """Every daily indicator. All of these are causal: row t only uses data <= t, so the frame
+    can be computed once on full history and sliced at any date without look-ahead."""
     high, low, close, volume = df["High"], df["Low"], df["Close"], df["Volume"]
 
     # MACD (daily)
     dif = _ema(close, p.macd_fast) - _ema(close, p.macd_slow)
     dea = _ema(dif, p.macd_signal)
-
-    # MACD (weekly), mapped back onto the daily index
-    weekly = close.resample("W-FRI").last().dropna()
-    w_dif = _ema(weekly, p.macd_fast) - _ema(weekly, p.macd_slow)
-    w_dea = _ema(w_dif, p.macd_signal)
-    wk_above0 = _bool(((w_dif > 0) & (w_dea > 0)).reindex(df.index, method="ffill"))
 
     # VWMA vs SMA
     vol_sum = volume.rolling(p.vwma_period).sum()
@@ -82,12 +77,13 @@ def compute_indicators(df: pd.DataFrame, p: IndicatorParams) -> pd.DataFrame:
     kdj_k = rsv.ewm(com=2, adjust=False).mean()
     kdj_d = kdj_k.ewm(com=2, adjust=False).mean()
 
-    # Aroon
+    # Aroon: position of the highest high / lowest low inside the window (0 = oldest, n = today),
+    # so Aroon-Up = 100 when the highest high is today (StockCharts definition)
     n = p.aroon_period
-    bars_since_high = high.rolling(n + 1).apply(np.argmax, raw=True)
-    bars_since_low = low.rolling(n + 1).apply(np.argmin, raw=True)
-    aroon_up = 100 * (n - bars_since_high) / n
-    aroon_down = 100 * (n - bars_since_low) / n
+    pos_of_high = high.rolling(n + 1).apply(np.argmax, raw=True)
+    pos_of_low = low.rolling(n + 1).apply(np.argmin, raw=True)
+    aroon_up = 100 * pos_of_high / n
+    aroon_down = 100 * pos_of_low / n
 
     # Awesome Oscillator
     median_price = (high + low) / 2
@@ -106,7 +102,6 @@ def compute_indicators(df: pd.DataFrame, p: IndicatorParams) -> pd.DataFrame:
             "close": close,
             "dif": dif,
             "dea": dea,
-            "wk_macd_above0": wk_above0,
             "vwma": vwma,
             "sma": sma,
             "mfi": mfi,
@@ -135,6 +130,23 @@ def compute_indicators(df: pd.DataFrame, p: IndicatorParams) -> pd.DataFrame:
     out["macd_gold_5d"] = _bool(gold.rolling(5).sum() > 0)
     out["macd_death_5d"] = _bool(death.rolling(5).sum() > 0)
     out["sma200"] = close.rolling(200).mean()
+    return out
+
+
+def weekly_macd_above0_series(close: pd.Series, p: IndicatorParams) -> pd.Series:
+    """Weekly MACD above zero, indexed by week-ending Friday. A bar dated Friday s is a complete
+    week, so querying .loc[:t] only ever sees completed weeks -> point-in-time safe."""
+    weekly = close.resample("W-FRI").last().dropna()
+    w_dif = _ema(weekly, p.macd_fast) - _ema(weekly, p.macd_slow)
+    w_dea = _ema(w_dif, p.macd_signal)
+    return _bool((w_dif > 0) & (w_dea > 0))
+
+
+def compute_indicators(df: pd.DataFrame, p: IndicatorParams) -> pd.DataFrame:
+    """Return every indicator as a column aligned with the price bars (daily + weekly MACD)."""
+    out = compute_daily_indicators(df, p)
+    wk = weekly_macd_above0_series(df["Close"], p)
+    out["wk_macd_above0"] = _bool(wk.reindex(df.index, method="ffill"))
     return out
 
 
@@ -168,6 +180,52 @@ def volume_profile(df: pd.DataFrame, lookback: int = 252, bins: int = 50) -> dic
             "price": price, "volume": vol}
 
 
+def snapshot_row(df: pd.DataFrame, last: pd.Series, vp: dict, p: IndicatorParams,
+                 spy_series: pd.Series | None = None) -> dict:
+    """One snapshot row from a (daily) indicator row + volume profile of `df` (both must already
+    be restricted to data <= the as-of date; the indicator row is causal by construction)."""
+    lb = p.rs_lookback
+    row = {
+        "close": float(last["close"]),
+        "dif": float(last["dif"]),
+        "dea": float(last["dea"]),
+        "wk_macd_above0": bool(last["wk_macd_above0"]),
+        "vwma": float(last["vwma"]),
+        "sma": float(last["sma"]),
+        "mfi": float(last["mfi"]),
+        "rsi": float(last["rsi"]),
+        "kdj_k": float(last["kdj_k"]),
+        "kdj_d": float(last["kdj_d"]),
+        "aroon_up": float(last["aroon_up"]),
+        "aroon_down": float(last["aroon_down"]),
+        "ao": float(last["ao"]),
+        "ao_rising": bool(last["ao_rising"]),
+        "coppock": float(last["coppock"]),
+        "ema_align": bool(last["ema_align"]),
+        "vp_poc": vp["poc"],
+        "vp_vah": vp["vah"],
+        "vp_val": vp["val"],
+        "ema_short_val": float(last["ema_short"]),
+        "ema_mid_val": float(last["ema_mid"]),
+        "atr14": float(last["atr14"]),
+        "vol_ratio": float(last["vol_ratio"]),
+        "macd_gold_5d": bool(last["macd_gold_5d"]),
+        "macd_death_5d": bool(last["macd_death_5d"]),
+        "above_sma200": float(last["close"] > last["sma200"]) if pd.notna(last["sma200"]) else np.nan,
+    }
+    if len(df) > lb:
+        row["ret_3m"] = float(df["Close"].iloc[-1] / df["Close"].iloc[-1 - lb] - 1)
+    else:
+        row["ret_3m"] = np.nan
+    if spy_series is not None and len(df) > lb:
+        spy_close = spy_series.reindex(df.index).ffill()
+        ratio = df["Close"] / spy_close
+        row["rs_3m"] = float(ratio.iloc[-1] / ratio.iloc[-1 - lb] - 1) if ratio.iloc[-1 - lb] > 0 else np.nan
+    else:
+        row["rs_3m"] = np.nan
+    return row
+
+
 def build_snapshot(prices: dict[str, pd.DataFrame], p: IndicatorParams, spy: pd.Series | pd.DataFrame | None = None) -> pd.DataFrame:
     """One row per ticker holding the latest value of every indicator."""
     spy_series = spy["Close"] if isinstance(spy, pd.DataFrame) else spy
@@ -176,49 +234,8 @@ def build_snapshot(prices: dict[str, pd.DataFrame], p: IndicatorParams, spy: pd.
         if len(df) < p.min_bars:
             continue
         ind = compute_indicators(df, p)
-        last = ind.iloc[-1]
         vp = volume_profile(df, p.vp_lookback, p.vp_bins)
-        lb = p.rs_lookback
-        row = {
-            "ticker": ticker,
-            "close": float(last["close"]),
-            "dif": float(last["dif"]),
-            "dea": float(last["dea"]),
-            "wk_macd_above0": bool(last["wk_macd_above0"]),
-            "vwma": float(last["vwma"]),
-            "sma": float(last["sma"]),
-            "mfi": float(last["mfi"]),
-            "rsi": float(last["rsi"]),
-            "kdj_k": float(last["kdj_k"]),
-            "kdj_d": float(last["kdj_d"]),
-            "aroon_up": float(last["aroon_up"]),
-            "aroon_down": float(last["aroon_down"]),
-            "ao": float(last["ao"]),
-            "ao_rising": bool(last["ao_rising"]),
-            "coppock": float(last["coppock"]),
-            "ema_align": bool(last["ema_align"]),
-            "vp_poc": vp["poc"],
-            "vp_vah": vp["vah"],
-            "vp_val": vp["val"],
-            "ema_short_val": float(last["ema_short"]),
-            "ema_mid_val": float(last["ema_mid"]),
-            "atr14": float(last["atr14"]),
-            "vol_ratio": float(last["vol_ratio"]),
-            "macd_gold_5d": bool(last["macd_gold_5d"]),
-            "macd_death_5d": bool(last["macd_death_5d"]),
-            "above_sma200": float(last["close"] > last["sma200"]) if pd.notna(last["sma200"]) else np.nan,
-        }
-        if len(df) > lb:
-            row["ret_3m"] = float(df["Close"].iloc[-1] / df["Close"].iloc[-1 - lb] - 1)
-        else:
-            row["ret_3m"] = np.nan
-        if spy_series is not None and len(df) > lb:
-            spy_close = spy_series.reindex(df.index).ffill()
-            ratio = df["Close"] / spy_close
-            row["rs_3m"] = float(ratio.iloc[-1] / ratio.iloc[-1 - lb] - 1) if ratio.iloc[-1 - lb] > 0 else np.nan
-        else:
-            row["rs_3m"] = np.nan
-        rows.append(row)
+        rows.append({"ticker": ticker, **snapshot_row(df, ind.iloc[-1], vp, p, spy_series)})
     snap = pd.DataFrame(rows).set_index("ticker")
     if not snap.empty:
         snap["rs_rank"] = snap["rs_3m"].rank(pct=True)

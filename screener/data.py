@@ -97,7 +97,7 @@ def load_prices(tickers: list[str], period: str = "2y", force: bool = False, pro
             for i, (tk, df) in enumerate(pool.map(lambda x: _download_one(x, period), missing)):
                 if df is not None:
                     prices[tk] = df
-                _progress(progress, int(100 * (i + 1) / len(missing)), f"逐一下載中：{i + 1}/{len(missing)}")
+                _progress(progress, int(100 * (i + 1) / len(missing)), 100, f"逐一下載中：{i + 1}/{len(missing)}")
     if BENCHMARK not in prices:
         raise RuntimeError("無法取得 SPY 基準價格，請稍後按「重新下載」再試。")
     wide = pd.concat({tk: d for tk, d in prices.items()}, axis=1).sort_index(axis=1)

@@ -2,3 +2,8 @@
 __pycache__/
 *.pyc
 .venv/
+.coverage
+htmlcov/
+.pytest_cache/
+audit/output/
+backtest/output/

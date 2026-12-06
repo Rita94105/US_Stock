@@ -18,6 +18,7 @@ streamlit run app.py
 
 | 分頁 | 內容 |
 |---|---|
+| 回測結果說明 | 結論、採用的驗收標準與達成情況、兩種規則版本的差異、測試結果、需要客戶決定的問題與採用的預設值（內容整理自 `CLIENT_REPORT_BACKTEST.md`）|
 | 大盤環境 | 依 SPY 與 200 日均線、利率方向、殖利率曲線、通膨、流動性、VIX 判斷順風／中性／逆風；顯示景氣階段（美林時鐘）、順風產業、建議總持股比例與市場廣度 |
 | 選股結果 | 通過硬性條件的股票依總分排名，並列出每檔的買賣建議、轉弱訊號數與停損參考價；不足設定的檔數時另列「只差一項條件」的備選名單；可下載 CSV |
 | 個股詳情 | 先顯示投資建議（建議、理由、參考價位、其他提醒），接著是全寬的 K 線圖（可切換日線、週線、月線、季線、年線，並標示每一根 K 棒代表的時間與顯示區間），再列出轉強與轉弱訊號，最後是財務體質：客戶財務門檻檢核、最近 5 個會計年度的財務趨勢、技術面條件達成表 |
@@ -28,7 +29,14 @@ streamlit run app.py
 
 ## 篩選邏輯
 
-每一項條件有三種模式：
+左側最上方可切換兩種規則版本：
+
+- **文件嚴格版（預設）**：客戶文件文字敘述的 6 個技術面條件與 7 項財務門檻全部是必要條件。其中 5 項財務門檻使用
+  SEC 公開財報（第一次使用請在左側按「下載 SEC 歷史財報」）；預估成長率與 PEG 使用目前的分析師預估。
+  賣出訊號是文件列出的 14 個「轉變時點」，不使用停損。規則定義在 `screener/strict_rules.py`。
+- **原型版**：客戶文件步驟表的 5 個條件設為硬性條件，其餘為計分，買賣建議與停損為原型設定。
+
+每一項條件有三種模式（僅原型版可調整）：
 
 - **硬性條件**：必須全部通過，否則剔除。
 - **計分**：同類別內的條件平均計分，再依類別權重加總成 0–100 的總分，用來排名。
@@ -73,6 +81,30 @@ streamlit run app.py
 - 全部股票：每天美國收盤後下載一次（台灣時間約早上 6 點以後）。
 - 若確實需要盤中報價：只針對選股結果（約 15–30 檔）更新，並改用有批量報價功能的付費資料源。
 
+## 驗證（單元測試與資料稽核）
+
+見 `VALIDATION_PLAN.md`。
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest                                  # 單元測試（離線，mock 所有網路）
+python -m pytest --cov=screener --cov-report=term-missing
+python audit/run_audit.py                         # 稽核現有 .cache（唯讀）
+python audit/run_audit.py --fresh                 # 先重新下載乾淨資料再稽核（需網路）
+```
+
+## 回測（point-in-time）
+
+見 `VALIDATION_PLAN.md` 階段 3。資料準備（歷史成分股 + 未調整價格自行調整）在 `screener/backtest_data.py`，回測引擎在 `backtest.py`：
+
+```bash
+python backtest.py --start 2021-01-01 --universe sp500 --run-name base   # 單一版本
+python experiments.py                                                  # 全部實驗與統計檢定（約 17 分鐘）
+python strict_backtest.py                                              # 依原始文件嚴格條件的 8 個事先指定版本
+```
+
+結果輸出到 `backtest/output/`。**回測結論：原型版與文件嚴格版在 2021–2026 都沒有勝過買入持有 SPY**，詳見 `VALIDATION_PLAN.md`。
+
 ## 程式結構
 
 ```
@@ -84,4 +116,7 @@ screener/screen.py      條件定義與篩選／計分引擎
 screener/advice.py      買賣建議（轉強與轉弱訊號、停損參考）
 screener/finance.py     財務門檻檢核與年度趨勢
 screener/charts.py      Plotly 個股圖表
+tests/                  pytest 單元測試（tests/refimpl.py 為獨立第二版指標實作）
+audit/                  資料稽核腳本，輸出到 audit/output/
+VALIDATION_PLAN.md      驗證計畫與階段 0 驗收標準
 ```

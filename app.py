@@ -1,9 +1,12 @@
-"""S&P 500 screener prototype built from the client's analysis model (2026-11-04 version).
+"""S&P 500 screener built from the client's analysis model (2026-11-04 version).
+
+Two rule sets can be shown (sidebar "規則版本"):
+  原型版      the first prototype: the document's 4-step table as hard conditions + a scoring model
+  文件嚴格版  every condition in the document's (stricter) text, document sell events, and the
+              financial thresholds from point-in-time SEC filings
 
 Run from the project folder:  streamlit run app.py
 """
-import html
-import re
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -13,6 +16,7 @@ import pandas as pd
 import streamlit as st
 
 from screener.advice import STOP_METHODS, AdviceParams, advise, advise_all
+from screener.backtest_data import fetch_sp500_history
 from screener.charts import EXTRA_INDICATORS, MIN_INDICATOR_BARS, TIMEFRAMES, stock_chart
 from screener.data import BENCHMARK, fundamentals_status, load_bars, load_fundamentals, load_prices, load_statements, load_universe
 from screener.finance import format_yearly, fund_checklist
@@ -20,6 +24,9 @@ from screener.indicators import IndicatorParams, build_snapshot
 from screener.market import STAGE_SECTORS, VERDICT_ICON, assess_market, load_macro, load_vix
 from screener.screen import (CONDITIONS, DEFAULT_WEIGHTS, FUNDAMENTAL_GROUP, GROUPS, HARD, MACRO_GROUP, MODES, OFF,
                              SCORE, Thresholds, checklist, run_screen)
+from screener.sec_fundamentals import ensure_fund_steps, latest_fund_state
+from screener.strict_rules import (FUND_LABELS, latest_sell_events, run_strict_screen, strict_advise_all,
+                                   strict_checklist)
 
 HELP_TECH = [
     {"指標": "MACD（平滑異同移動平均線）",
@@ -66,69 +73,6 @@ HELP_FIN = [
     {"名詞": "美林時鐘", "白話說明": "依據經濟成長與通膨把景氣分成復甦、過熱、停滯性通膨、衰退四階段，各階段表現較好的產業不同。"},
 ]
 
-# 需與客戶確認的規格問題；「建議回答」是原型的建議，不是客戶的決定
-QUESTIONS = [
-    ("所有條件必須同時成立，還是可有優先順序？",
-     "實測全部條件同時成立時，S&P 500 只剩 0 檔，選不出 10–15 檔。",
-     "少數必要條件用來過濾，其餘條件用來計分排名（原型目前的做法）。"),
-    ("財務面和技術面哪個優先？各占多少比重？",
-     "財務門檻偏向便宜的價值股，技術條件偏向已經上漲的強勢股，兩者同時要求會互相抵銷。",
-     "技術面約 70%，用來決定進場時機；財務面約 30%，用來排除體質差的公司。偏長線投資可改為各半。"),
-    ("賣出規則是什麼？",
-     "文件只有進場條件，沒有出場與停損，系統無法給出完整的操作建議。",
-     "出現 2 個以上轉弱訊號就賣出；停損以跌破 EMA60 或 2 倍 ATR 為準。"),
-    ("每檔股票占總資金多少比例？總共持有幾檔？多久重新篩選一次？",
-     "沒有資金配置規則，就無法評估風險與報酬。",
-     "持有 10–15 檔、每檔約 7–10%；每週重新篩選，每天監控轉弱訊號。"),
-    ("每個指標的參數是多少？",
-     "文件只說「通常基於日 K 線」，沒有指定參數，而不同參數的結果差異很大。",
-     "先用業界慣用參數（RSI 14、MACD 12/26/9、Aroon 25、VWMA 20、AO 5/34），之後用回測調整。"),
-    ("趨勢指標要看日線還是週線？",
-     "文件寫「周／日線級別」，但沒有說明哪一個指標用哪一種。",
-     "週線判斷大趨勢，日線決定進場時機。"),
-    ("「預計淨利增速」怎麼定義？上限是多少？",
-     "文件只寫到「15%≤G≤」，上限被截斷；資料源多數只提供預估 EPS（每股盈餘），不一定有淨利。",
-     "用分析師預估的下一年度 EPS 成長率，範圍 15%–50%；過高的預估通常不可靠。"),
-    ("PEG 要怎麼計算？",
-     "不同算法的 PEG 差很多，而且獲利基期很低時會失真。",
-     "預估本益比除以預估成長率，並排除 EPS 低於 2 美元的公司。"),
-    ("淨值為負的公司（例如大量買回庫藏股的 Apple）要怎麼計算 ROE？",
-     "淨值為負時 ROE 沒有意義。",
-     "這類公司改用 ROIC 判斷。"),
-    ("負債權益比 ≤ 0.5 是否要按產業調整？",
-     "金融業、公用事業、REITs 本來就是高槓桿；實測公用事業 0%、REITs 10% 能通過，能源業則有 62%。",
-     "按產業設定不同門檻，或金融業與 REITs 不適用這一條。"),
-    ("總體經濟指標會如何改變選股結果？",
-     "文件只列出要追蹤的指標，沒有寫對應的規則，例如升息時要調整什麼。",
-     "順風時正常選股；中性時持股五到七成；逆風時只保留分數最高的股票並降低持股。"),
-    ("護城河、市場規模、市占率的資料從哪裡取得？",
-     "這些是定性資料，沒有免費的結構化來源。",
-     "先由人工在系統內評分（1–5 分），之後再評估用 AI 從年報整理。"),
-    ("VPVR 的「可視範圍」要取多長時間？支撐看 POC 還是 VAL？",
-     "可視範圍會隨圖表縮放而改變，系統需要固定的天數才有一致的標準。",
-     "固定取 252 個交易日，支撐看 VAL。"),
-    ("Coppock 曲線要用日線還是原始設計的月線？",
-     "它原本是抓長期底部的月線指標，套用在個股日線會有很多假訊號。",
-     "使用週線或月線，用來確認大趨勢，不用於短線進出。"),
-    ("驗收標準是什麼？",
-     "沒有標準就無法判斷系統是否有效，也無法決定參數怎麼調整。",
-     "以 3–5 年回測，報酬優於 SPY、最大下跌幅度小於 SPY，且換手率在可接受範圍內。"),
-    ("可接受的資料費用預算是多少？需要多即時的資料？",
-     "免費資料（Yahoo）不保證穩定且有延遲；付費資料源每月數十到數百美元。",
-     "原型階段用免費資料；正式上線時，若只需要收盤後的數據，每月數十美元的資料源就足夠。"),
-]
-
-NOTES = """
-- **預設的硬性條件**是客戶文件中 4 步驟選股表（MACD 趨勢、價格高於 VWMA 且 MFI 大於 50、Aroon-Up 大於 70、RSI 小於 70）；其餘條件預設為計分。
-- 文件的文字敘述要求所有條件同時成立，但這樣通常選不出 10–15 檔，所以原型改用「硬性條件過濾＋計分排名」。
-- **大盤環境的判斷規則是原型預設**：客戶文件只列出要追蹤的總體指標，沒有給出判斷規則；順風／中性／逆風的門檻、建議持股比例與各階段的順風產業都需要客戶確認。
-- **買賣建議的規則也是原型預設**：買進須通過全部硬性條件、總分達到門檻、未超買且轉弱訊號少於 2 個；出現 2 個以上轉弱訊號則建議賣出／減碼。客戶文件尚未定義賣出與停損規則。
-- 財務數據為近似值：5 年平均 ROE、ROIC、營業現金流／淨利等來自 Yahoo 的年度財報；預估成長率與 PEG 以 Yahoo 的預估 EPS 計算，並非客戶所說的「預估淨利增速」。
-- VPVR 以固定回看天數計算（預設 252 個交易日），因為「可視範圍」會隨圖表縮放而改變。Coppock 曲線以日線計算，原始設計是月線。
-- 股票池為目前的 S&P 500 成分股，回測時需改用歷史成分股，避免高估績效。
-- 原型沒有回測、部位管理與護城河等定性分析。
-"""
-
 FUND_COLS = ["roe", "return_on_capital", "eps_growth", "peg", "trailing_eps", "debt_to_fcf", "debt_to_equity", "forward_pe",
              "trailing_pe", "gross_margin", "operating_margin", "profit_margin", "revenue_growth", "price_to_book", "ev_to_ebitda"]
 VALUE_COLS = {
@@ -139,6 +83,121 @@ VALUE_COLS = {
     "debt_to_fcf": ("總負債／自由現金流", 1), "debt_to_equity": ("負債權益比", 2), "forward_pe": ("預估本益比", 1),
 }
 ADVICE_ICON = {"買進": "🟢", "觀望": "🟡", "賣出／減碼": "🔴"}
+
+# --------------------------------------------------------------------------- backtest summary (source: CLIENT_REPORT_BACKTEST.md)
+BT_CRITERIA = [
+    {"驗收項目": "年化報酬", "標準": "高於 SPY", "為什麼": "直接買進並持有 SPY 不需要任何選股，模型至少要勝過它才有使用的價值"},
+    {"驗收項目": "扣除交易成本後的年化報酬", "標準": "每次買賣來回成本 0.15%，扣掉之後仍高於 SPY", "為什麼": "模型的買賣愈頻繁，成本影響愈大"},
+    {"驗收項目": "夏普比率", "標準": "高於 SPY", "為什麼": "每承擔一分風險換到的報酬，要比大盤好"},
+    {"驗收項目": "最大下跌幅度", "標準": "小於 SPY", "為什麼": "模型若不能提高報酬，至少要能減少虧損"},
+    {"驗收項目": "勝率或盈虧比", "標準": "勝率高於 50%，或盈虧比高於 1.5", "為什麼": "獲利的交易要夠多，或單次獲利要夠大"},
+    {"驗收項目": "報酬差異是否可信", "標準": "統計檢定的 p 值小於 0.05", "為什麼": "排除「只是運氣好」的可能"},
+    {"驗收項目": "是否只是巧合", "標準": "過度擬合機率（PBO）低於 20%", "為什麼": "測試很多種設定後，最好的那個常常只是巧合"},
+    {"驗收項目": "是否只是嘗試多次後的僥倖", "標準": "Deflated Sharpe Ratio 高於 0.95", "為什麼": "依嘗試的次數校正夏普比率"},
+]
+BT_ACCEPT_PROTOTYPE = [
+    {"驗收項目": "年化報酬", "模型的表現": "+3.9%（SPY +17.9%）", "結果": "未達成"},
+    {"驗收項目": "扣除來回成本 0.15% 後", "模型的表現": "+5.8%（SPY +17.9%）", "結果": "未達成"},
+    {"驗收項目": "夏普比率", "模型的表現": "0.37（SPY 1.15）", "結果": "未達成"},
+    {"驗收項目": "最大下跌幅度", "模型的表現": "-21.4%（SPY -19.0%）", "結果": "未達成"},
+    {"驗收項目": "勝率 / 盈虧比", "模型的表現": "35% / 1.12", "結果": "未達成"},
+    {"驗收項目": "p 值", "模型的表現": "0.97", "結果": "未達成"},
+    {"驗收項目": "PBO", "模型的表現": "50%", "結果": "未達成"},
+    {"驗收項目": "Deflated Sharpe Ratio", "模型的表現": "0.17 到 0.37", "結果": "未達成"},
+]
+BT_ACCEPT_STRICT = [
+    {"驗收項目": "年化報酬", "模型的表現": "+2.6%（SPY +12.2%）", "結果": "未達成"},
+    {"驗收項目": "扣除交易成本後", "模型的表現": "+2.6%（已扣除每次來回 0.30% 的成本）", "結果": "未達成"},
+    {"驗收項目": "夏普比率", "模型的表現": "0.48（SPY 0.77）", "結果": "未達成"},
+    {"驗收項目": "最大下跌幅度", "模型的表現": "-12.2%（SPY -25.4%）", "結果": "達成"},
+    {"驗收項目": "勝率 / 盈虧比", "模型的表現": "49% / 1.20", "結果": "未達成"},
+    {"驗收項目": "p 值", "模型的表現": "0.95", "結果": "未達成"},
+    {"驗收項目": "PBO", "模型的表現": "50%", "結果": "未達成"},
+    {"驗收項目": "Deflated Sharpe Ratio", "模型的表現": "0.27", "結果": "未達成"},
+]
+BT_VERSIONS = [
+    {"項目": "選股條件", "原型版": "文件步驟表的 5 個條件為必要條件，文件文字敘述中較嚴格的條件只用來計分",
+     "文件嚴格版": "文件文字敘述的全部 6 個條件都是必要條件（文字敘述比步驟表嚴格）"},
+    {"項目": "進場條件", "原型版": "收盤價高於 VWMA 為必要條件；EMA 與籌碼峰支撐只計分",
+     "文件嚴格版": "收盤價站上 EMA20 與 EMA60，且未跌破籌碼峰支撐"},
+    {"項目": "財務條件", "原型版": "7 項門檻中 5 項計分，使用 Yahoo 最新數字；回測時未使用",
+     "文件嚴格版": "7 項都是必要條件；其中 5 項改用 SEC 申報資料（以申報日為準）並納入回測，預估淨利增速與 PEG 無法回測"},
+    {"項目": "賣出訊號", "原型版": "9 個，檢查指標目前的「狀態」；KDJ、AO、Coppock、頂背離未實作",
+     "文件嚴格版": "14 個，檢查「轉變的時點」；文件列出的每個賣出訊號都有實作"},
+    {"項目": "賣出規則", "原型版": "同時出現 2 個轉弱狀態，或跌破停損參考價就賣出",
+     "文件嚴格版": "兩種都測試：出現任何一個賣出訊號就賣出；同一日出現兩個才賣出。不使用停損"},
+    {"項目": "持股與資金", "原型版": "每週重新選股取前 15 名，每檔相同金額，不在名單中的持股賣出",
+     "文件嚴格版": "每檔投入總資金的 1/15，選不到就保留現金；持股只因賣出訊號出場"},
+    {"項目": "測試方式", "原型版": "83 種設定（含參數調整），並用前後段驗證",
+     "文件嚴格版": "8 個事先指定的版本，全部列出、不挑選"},
+]
+BT_PROTOTYPE_YEARS = [
+    {"年度": "2021", "原型版": "-1.5%", "SPY": "+27.0%"}, {"年度": "2022", "原型版": "-20.4%", "SPY": "-19.5%"},
+    {"年度": "2023", "原型版": "-7.1%", "SPY": "+24.3%"}, {"年度": "2024", "原型版": "-3.4%", "SPY": "+23.3%"},
+    {"年度": "2025", "原型版": "-15.8%", "SPY": "+16.4%"}, {"年度": "2026", "原型版": "+8.1%", "SPY": "+6.8%"},
+]
+BT_PROTOTYPE_FINDINGS = [
+    "**沒有任何一種設定勝過 SPY。** 54 種組合設定的年化報酬與夏普比率勝過 SPY 的都是 0 個。",
+    "**買賣太頻繁。** 每年買賣金額約為資金的 85 倍，手續費每提高 0.1%，年化報酬就減少約 8 到 9 個百分點。",
+    "**不收手續費也沒有優勢。** 年化報酬只有 +1.2%，SPY 為 +12.2%，選出的股票本身表現並沒有比大盤好。",
+    "**「RSI 小於 70」傷害最大。** 拿掉後年化報酬從 -7.3% 改善到 -2.3%，但仍然虧損。",
+]
+BT_STRICT_RESULTS = [
+    {"賣出規則": "任一訊號", "執行頻率": "每週", "財務條件": "只用技術面", "年化報酬": "-8.9%", "夏普比率": "-1.41",
+     "最大下跌幅度": "-44.3%", "平均投入股市的資金": "24%", "勝率": "41%"},
+    {"賣出規則": "兩個訊號", "執行頻率": "每週", "財務條件": "只用技術面", "年化報酬": "-2.3%", "夏普比率": "-0.18",
+     "最大下跌幅度": "-20.2%", "平均投入股市的資金": "47%", "勝率": "42%"},
+    {"賣出規則": "任一訊號", "執行頻率": "每月", "財務條件": "只用技術面", "年化報酬": "-0.2%", "夏普比率": "-0.03",
+     "最大下跌幅度": "-11.9%", "平均投入股市的資金": "6%", "勝率": "46%"},
+    {"賣出規則": "兩個訊號", "執行頻率": "每月", "財務條件": "只用技術面", "年化報酬": "+2.6%", "夏普比率": "0.48",
+     "最大下跌幅度": "-12.2%", "平均投入股市的資金": "15%", "勝率": "49%"},
+    {"賣出規則": "任一訊號", "執行頻率": "每週", "財務條件": "加 5 項財務門檻", "年化報酬": "+0.2%", "夏普比率": "0.16",
+     "最大下跌幅度": "-3.3%", "平均投入股市的資金": "2%", "勝率": "47%"},
+    {"賣出規則": "兩個訊號", "執行頻率": "每週", "財務條件": "加 5 項財務門檻", "年化報酬": "+0.2%", "夏普比率": "0.09",
+     "最大下跌幅度": "-5.6%", "平均投入股市的資金": "4%", "勝率": "43%"},
+    {"賣出規則": "任一訊號", "執行頻率": "每月", "財務條件": "加 5 項財務門檻", "年化報酬": "+0.5%", "夏普比率": "0.66",
+     "最大下跌幅度": "-0.8%", "平均投入股市的資金": "0.5%", "勝率": "61%"},
+    {"賣出規則": "兩個訊號", "執行頻率": "每月", "財務條件": "加 5 項財務門檻", "年化報酬": "+0.4%", "夏普比率": "0.29",
+     "最大下跌幅度": "-2.5%", "平均投入股市的資金": "1%", "勝率": "52%"},
+]
+BT_STRICT_FINDINGS = [
+    "**8 個版本全部輸給 SPY 的 +12.2%。**",
+    "**大部分資金是閒置的。** 嚴格條件下同時符合的股票很少，持股又很快因為賣出訊號出場，只用技術面條件的版本平均只有 6% 到 47% 的資金投入股市。",
+    "**投入股市的資金是虧損的。** 以「任一訊號、每週、只用技術面」為例，6 年內進出 2,630 次，平均每次虧損 0.31%，約等於一次來回的交易成本。",
+    "**加上財務條件後幾乎沒有股票可買。** S&P 500 成分股中平均只有 4.8% 同時符合 5 項財務門檻，每次篩選平均只有 0.6 檔同時符合技術面與財務條件。",
+]
+BT_DECISIONS = [
+    {"問題": "「水上金叉」是指目前的狀態，還是最近剛交叉？", "採用的預設值": "目前的狀態：DIF 大於 DEA，而且兩者都在 0 以上",
+     "說明": "若要求最近 5 個交易日內剛交叉，每天平均只剩 4 檔，10% 的日子完全選不到"},
+    {"問題": "「關鍵籌碼峰支撐」是指哪一個價位？", "採用的預設值": "成交量最集中區域的下緣",
+     "說明": "文件提到三個價位，沒有說明支撐是指哪一個"},
+    {"問題": "預計淨利增速的上限是多少？", "採用的預設值": "不設上限", "說明": "文件寫「15% ≤ G ≤」，上限是空白的"},
+    {"問題": "ROIC 怎麼計算？", "採用的預設值": "稅後營業利益 ÷（總資產 − 現金）",
+     "說明": "影響很大：改用「÷（總負債 + 股東權益 − 現金）」時，ROIC 達到 12% 的公司比例從 25% 提高到 42%"},
+    {"問題": "「帶量」的標準是什麼？", "採用的預設值": "成交量高於 20 日平均的 1.2 倍", "說明": "文件沒有規定數字"},
+    {"問題": "「頂背離」要比較多長的期間？", "採用的預設值": "最近 60 個交易日", "說明": "文件沒有規定期間"},
+    {"問題": "Coppock 曲線用日線還是週線？", "採用的預設值": "日線，與其他指標一致", "說明": "這個指標原本的設計是用月線"},
+    {"問題": "選不到 10 檔時怎麼處理？", "採用的預設值": "持有較少的股票，不放寬條件", "說明": "嚴格條件下通常選不到 10 檔"},
+    {"問題": "文件沒有停損，要不要停損？", "採用的預設值": "不使用停損", "說明": "改以「收盤價跌破籌碼峰支撐」作為賣出訊號"},
+    {"問題": "持股賣出後，多久補買新的股票？", "採用的預設值": "每週一次（另外也測試了每月一次）", "說明": "文件沒有規定"},
+    {"問題": "出現幾個賣出訊號要賣出？", "採用的預設值": "兩種都測試：任一訊號；同一日兩個訊號", "說明": "文件只列出個別訊號，沒有規定如何組合"},
+    {"問題": "財務門檻是必要條件還是參考指標？", "採用的預設值": "必要條件，必須全部符合", "說明": "文件沒有明確說明"},
+]
+BT_CONFIRMATIONS = [
+    "**選股條件有兩種寫法。** 文件的文字說明比步驟表嚴格，文件嚴格版以文字說明為準，請確認是否正確。",
+    "**「加入三個技術維度」只列了兩個。** 文件只列出 EMA 均線系統與 VPVR。",
+    "**預計淨利增速的上限沒有填寫。**",
+    "**賣出規則沒有定義。** 文件列出個別的賣出訊號，但沒有說明出現幾個訊號要賣出，也沒有停損、資金配置、選股頻率的規定。",
+    "**財務門檻是必要條件還是參考指標，沒有說明。**",
+    "**大盤環境指標。** 文件要求追蹤的 PCE、GDP、非農就業、失業率、ISM PMI 尚未使用；順風／逆風的判斷門檻是我們另行設定的。",
+]
+BT_LIMITS = [
+    "**已下市公司的資料不完整。** 677 檔曾經是成分股的公司中，有 81 檔已下市而沒有價格資料，結果仍可能比實際情況樂觀。",
+    "**有兩項財務門檻沒有測試。** 預計淨利增速與 PEG 需要分析師的歷年預估，無法回測。",
+    "**資料期間只有六年**，而且這六年大多以上漲為主。",
+    "**建議：** 不要依照目前的規則實際買賣；請先確認上述待決問題；若要修改策略，需使用 2019 年以前的資料或模擬交易的新資料驗證，"
+    "避免在同一批資料上反覆調整。",
+]
 
 
 def fmt(col: str, fmt_type, v) -> str:
@@ -163,19 +222,59 @@ def display_frame(frame: pd.DataFrame, advice: pd.DataFrame | None) -> pd.DataFr
         a = advice.loc[frame.index]
         d["建議"] = a["advice"] + a["advice_level"].map(lambda v: f"（{v}）" if v != "—" else "")
         d["轉弱訊號"] = a["sell_signals"].astype(int).astype(str)
-        d["停損參考"] = [fmt("x", 2, v) for v in a["stop_ref"]]
+        d["籌碼峰支撐（參考）" if STRICT else "停損參考"] = [fmt("x", 2, v) for v in a["stop_ref"]]
     d["總分"] = frame["score"].map(lambda v: "—" if pd.isna(v) else int(round(v)))
-    d["硬性條件"] = frame["hard_met"].astype(str) + "/" + frame["hard_total"].astype(str)
-    d["計分條件"] = frame["score_met"].astype(str) + "/" + frame["score_total"].astype(str)
+    if STRICT:
+        d["必要條件"] = frame["hard_met"].astype(str) + "/" + frame["hard_total"].astype(str)
+    else:
+        d["硬性條件"] = frame["hard_met"].astype(str) + "/" + frame["hard_total"].astype(str)
+        d["計分條件"] = frame["score_met"].astype(str) + "/" + frame["score_total"].astype(str)
     for col, (label, fmt_type) in VALUE_COLS.items():
-        if col in frame:
+        if col in frame and not (STRICT and col in ("roe", "eps_growth", "peg", "debt_to_fcf", "debt_to_equity")):
             d[label] = [fmt(col, fmt_type, v) for v in frame[col]]
+    if STRICT:
+        sec = {"sec_roe": ("5 年平均 ROE（SEC）", "percent"), "sec_roic": ("ROIC（SEC）", "percent"),
+               "sec_debt_fcf": ("總債務／自由現金流（SEC）", 1), "sec_de": ("負債權益比（SEC）", 2),
+               "sec_ocf_ni": ("營業現金流／淨利（SEC）", 2), "eps_growth": ("預估 EPS 成長率", "percent"), "peg": ("PEG", 2)}
+        for col, (label, fmt_type) in sec.items():
+            if col in frame:
+                d[label] = [fmt(col, fmt_type, v) for v in frame[col]]
     return d.reset_index(drop=True)
 
 
 def show_advice(tk: str) -> dict:
     """Advice card for one ticker; returns the advice dict for the caller."""
     row = out["all"].loc[tk]
+    support = row["vp_poc"] if t.support == "POC" else row["vp_val"]
+    if STRICT:
+        a_row = advice.loc[tk]
+        fired = [s for s in str(a_row["fired_events"]).split("、") if s]
+        a = {"action": a_row["advice"], "level": a_row["advice_level"], "headline": a_row["advice_headline"],
+             "notes": [str(a_row["advice_notes"])] if str(a_row["advice_notes"]) else [], "fired": fired,
+             "unmet_hard": [s for s in str(a_row["unmet_hard"]).split("；") if s]}
+        icon = ADVICE_ICON.get(a["action"], "")
+        st.markdown(f"### {icon} 建議：{a['action']}")
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            st.write(a["headline"])
+            if a["fired"]:
+                st.markdown("**最新交易日出現的賣出訊號**")
+                for s in a["fired"]:
+                    st.markdown(f"- {s}")
+                st.caption("文件嚴格版的賣出規則：出現賣出訊號後，於下一個交易日開盤賣出（任一訊號，或同一日兩個訊號，兩種規則的回測結果見「回測結果說明」）。")
+            for s in a["notes"]:
+                if s:
+                    st.caption(s)
+        with c2:
+            values = [row["close"], support, row["vwma"], row["ema_short_val"], row["ema_mid_val"]]
+            levels = pd.DataFrame({
+                "參考價位": ["現價", f"籌碼峰支撐（{t.support}）", "VWMA", f"EMA{p.ema_short}", f"EMA{p.ema_mid}"],
+                "價格": [f"{v:,.2f}" if pd.notna(v) else "—" for v in values],
+                "距現價": [f"{(v / row['close'] - 1) * 100:+.1f}%" if pd.notna(v) else "—" for v in values],
+            })
+            st.table(levels)
+            st.caption("文件沒有規定停損，文件嚴格版不使用停損；籌碼峰支撐只列為參考價位。")
+        return a
     hard_keys = out["hard_keys"]
     unmet = [c for c in CONDITIONS if c.key in hard_keys and not bool(out["met"].loc[tk, c.key])]
     score = float(row["score"]) if pd.notna(row["score"]) else 0.0
@@ -191,7 +290,6 @@ def show_advice(tk: str) -> dict:
             for s in a["notes"]:
                 st.markdown(f"- {s}")
     with c2:
-        support = row["vp_poc"] if t.support == "POC" else row["vp_val"]
         values = [row["close"], support, row["vwma"], row["ema_short_val"], row["ema_mid_val"], a["stop"]]
         levels = pd.DataFrame({
             "參考價位": ["現價", f"籌碼峰支撐（{t.support}）", "VWMA", f"EMA{p.ema_short}", f"EMA{p.ema_mid}", f"停損參考（{ap.stop_method}）"],
@@ -203,12 +301,19 @@ def show_advice(tk: str) -> dict:
 
 
 st.set_page_config(page_title="美股強勢股篩選器", page_icon="📈", layout="wide")
-st.title("美股強勢股篩選器（原型）")
-st.caption("依據客戶「分析模型 20261104」建立：大盤環境 → 財務體質 → 技術面 → 選股與買賣建議。資料來源為 Yahoo Finance 與 FRED，僅供原型驗證。")
+st.title("美股強勢股篩選器")
+st.caption("依據客戶「分析模型更新 20261104 - Stock」建立：大盤環境 → 財務體質 → 技術面 → 選股與買賣建議。"
+           "資料來源為 Yahoo Finance、FRED 與 SEC 公開財報。**回測結果：兩種規則版本的報酬都沒有勝過買入持有 SPY**，詳見「回測結果說明」分頁。")
 
 # ============================================================================ sidebar: data
 refresh = False
 with st.sidebar:
+    st.header("0. 規則版本")
+    RULES = ["原型版", "文件嚴格版"]
+    rules_choice = st.radio("要顯示哪一種版本的規則", RULES, index=1,
+                            help="原型版：文件的步驟表當必要條件，其餘計分；文件嚴格版：文件文字敘述的全部條件都是必要條件，"
+                                 "財務門檻改用 SEC 申報資料，賣出訊號為文件列出的轉變時點。")
+    STRICT = rules_choice == "文件嚴格版"
     st.header("1. 資料")
     try:
         universe = load_universe()
@@ -240,6 +345,17 @@ with st.sidebar:
             load_fundamentals(tickers, force=True, progress=progress)
             st.rerun()
     fund = load_fundamentals(tickers, download=False)
+
+    sec_fund = None
+    if STRICT:
+        st.subheader("SEC 歷史財報（文件嚴格版的財務門檻）")
+        if st.button("下載 SEC 歷史財報（約 5 分鐘，只需做一次）"):
+            with st.spinner("下載並整理 SEC 公開財報…"):
+                try:
+                    ensure_fund_steps(fetch_sp500_history(), progress=progress)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"無法下載 SEC 財報：{exc}")
 
     # -------------------------------------------------------------------------- parameters
     st.header("2. 指標參數")
@@ -275,25 +391,35 @@ with st.sidebar:
 
     # -------------------------------------------------------------------------- conditions
     st.header("3. 篩選條件")
-    st.caption("「硬性條件」必須全部通過；「計分」條件用來在同一組股票中排名。")
     modes, weights = {}, {}
-    for g in GROUPS:
-        group_conditions = [c for c in CONDITIONS if c.group == g]
-        with st.expander(g, expanded=g in ("趨勢", "量價")):
-            if g == FUNDAMENTAL_GROUP and fund is None:
-                st.info("財務數據尚未載入，所以這組條件目前沒有作用。請回到上方「1. 資料」按「載入財務數據」。")
-            for c in group_conditions:
-                modes[c.key] = st.selectbox(c.label, MODES, index=MODES.index(c.default), key=f"mode_{c.key}")
+    if STRICT:
+        st.info("文件嚴格版：文件規定的 6 個技術面條件與 7 項財務門檻全部是必要條件，不能改成計分或不使用。"
+                "下方的類別權重只用來決定同時通過的股票之間的排名。")
+        for g in GROUPS:
             if g != FUNDAMENTAL_GROUP or fund is not None:
-                weights[g] = st.slider(f"{g} 計分權重", 0, 100, DEFAULT_WEIGHTS[g], key=f"w_{g}")
+                weights[g] = st.slider(f"{g} 排名權重", 0, 100, DEFAULT_WEIGHTS[g], key=f"w_{g}")
+        modes = {c.key: c.default for c in CONDITIONS}
+    else:
+        st.caption("「硬性條件」必須全部通過；「計分」條件用來在同一組股票中排名。")
+        for g in GROUPS:
+            group_conditions = [c for c in CONDITIONS if c.group == g]
+            with st.expander(g, expanded=g in ("趨勢", "量價")):
+                if g == FUNDAMENTAL_GROUP and fund is None:
+                    st.info("財務數據尚未載入，所以這組條件目前沒有作用。請回到上方「1. 資料」按「載入財務數據」。")
+                for c in group_conditions:
+                    modes[c.key] = st.selectbox(c.label, MODES, index=MODES.index(c.default), key=f"mode_{c.key}")
+                if g != FUNDAMENTAL_GROUP or fund is not None:
+                    weights[g] = st.slider(f"{g} 計分權重", 0, 100, DEFAULT_WEIGHTS[g], key=f"w_{g}")
 
-    with st.expander("買賣建議規則（原型預設，待客戶確認）"):
-        ap = AdviceParams(
-            buy_score=st.number_input("買進的總分門檻", 0, 100, 70),
-            rsi_overbought=st.number_input("RSI 超買（建議觀望）", 50, 100, 70),
-            mfi_overbought=st.number_input("MFI 資金過熱（建議觀望）", 50, 100, 80),
-            stop_method=st.selectbox("停損參考的方式", STOP_METHODS),
-        )
+        with st.expander("買賣建議規則（原型版設定）"):
+            ap = AdviceParams(
+                buy_score=st.number_input("買進的總分門檻", 0, 100, 70),
+                rsi_overbought=st.number_input("RSI 超買（建議觀望）", 50, 100, 70),
+                mfi_overbought=st.number_input("MFI 資金過熱（建議觀望）", 50, 100, 80),
+                stop_method=st.selectbox("停損參考的方式", STOP_METHODS),
+            )
+    if STRICT:
+        ap = AdviceParams()  # not used by the strict rules (no score threshold, no stop-loss)
 
     top_n = st.slider("4. 選出檔數", 5, 30, 15)
 
@@ -314,11 +440,75 @@ if view is not None:
     snapshot["sector_favor"] = snapshot["sector"].isin(view.favor_sectors).astype(float)
 if fund is not None:
     snapshot = snapshot.join(fund[FUND_COLS], how="left")
-out = run_screen(snapshot, modes, weights, t, top_n=top_n)
-advice = advise_all(out["all"], out, t, ap, view)
+sec_state = None
+if STRICT:
+    from pathlib import Path
+    from screener.sec_fundamentals import STEPS_FILE
+    if STEPS_FILE.exists():
+        sec_state = latest_fund_state(pd.read_parquet(STEPS_FILE), prices[BENCHMARK].index[-1])
+        if sec_state.empty:
+            sec_state = None
+    if sec_state is None:
+        st.sidebar.warning("SEC 歷史財報尚未建立：5 項財務門檻暫時全部視為未通過。請回到上方按「下載 SEC 歷史財報」。")
+    out = run_strict_screen(snapshot, t, sec_state, weights, top_n=top_n)
+    advice = strict_advise_all(out["all"], out, latest_sell_events(prices, p, t), t)
+else:
+    out = run_screen(snapshot, modes, weights, t, top_n=top_n)
+    advice = advise_all(out["all"], out, t, ap, view)
 
 breadth = snapshot["above_sma200"].dropna()
-tab_market, tab_result, tab_detail, tab_stats, tab_help = st.tabs(["大盤環境", "選股結果", "個股詳情", "條件統計", "指標說明"])
+tab_backtest, tab_market, tab_result, tab_detail, tab_stats, tab_help = st.tabs(
+    ["回測結果說明", "大盤環境", "選股結果", "個股詳情", "條件統計", "指標說明"])
+
+with tab_backtest:
+    st.header("結論")
+    st.error("**這套模型目前不建議用來實際買賣。** 2021–2026 年的回測中，兩種規則版本都沒有勝過單純持有 SPY"
+             "（同期間 SPY 年化報酬 +12.2%）。模型仍可用來整理候選名單、觀察大盤環境與檢視公司財務，"
+             "但「依照模型定期買進賣出」的作法，目前的數據不支持。")
+    st.caption("完整內容請見專案檔案 CLIENT_REPORT_BACKTEST.md。以下依序說明：驗收標準 → 兩種版本的差異 → 測試結果 → "
+               "需要客戶決定的問題 → 文件本身需要確認的地方。")
+
+    st.header("一、驗收標準")
+    st.markdown("客戶文件沒有說明怎樣算是「模型有效」，所以我們在回測之前先約定了下面 8 項標準。"
+                "如果模型有效，應該要符合每一項。")
+    st.dataframe(pd.DataFrame(BT_CRITERIA), width="stretch", hide_index=True)
+    st.markdown("**達成情況**")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("原型版")
+        st.dataframe(pd.DataFrame(BT_ACCEPT_PROTOTYPE), width="stretch", hide_index=True)
+        st.write("原型版使用 2023–2026 年驗證期間的數字（這段資料沒有用來挑選設定）。8 項全部沒有達成。")
+    with c2:
+        st.subheader("文件嚴格版")
+        st.dataframe(pd.DataFrame(BT_ACCEPT_STRICT), width="stretch", hide_index=True)
+        st.write("文件嚴格版以 8 個版本中年化報酬最高的一個檢查。只有「最大下跌幅度」達成，"
+                 "原因是這個版本平均只有 15% 的資金投入股市。")
+
+    st.header("二、兩種版本的差異")
+    st.dataframe(pd.DataFrame(BT_VERSIONS), width="stretch", hide_index=True)
+
+    st.header("三、測試結果")
+    st.subheader("原型版（83 種設定）")
+    st.dataframe(pd.DataFrame(BT_PROTOTYPE_YEARS), width="stretch", hide_index=True)
+    for s in BT_PROTOTYPE_FINDINGS:
+        st.markdown(f"- {s}")
+    st.subheader("文件嚴格版（8 個事先指定的版本，全部列出）")
+    st.dataframe(pd.DataFrame(BT_STRICT_RESULTS), width="stretch", hide_index=True)
+    for s in BT_STRICT_FINDINGS:
+        st.markdown(f"- {s}")
+
+    st.header("四、需要客戶決定的問題與採用的預設值")
+    st.markdown("原始文件有幾處沒有寫清楚或沒有規定。建立文件嚴格版時，我們先採用下表的預設值。"
+                "**這些是我們的建議，不是客戶的決定，請客戶確認或修改。**")
+    st.dataframe(pd.DataFrame(BT_DECISIONS), width="stretch", hide_index=True)
+
+    st.header("五、文件本身需要請客戶確認的地方")
+    for s in BT_CONFIRMATIONS:
+        st.markdown(f"- {s}")
+
+    st.header("六、限制與建議")
+    for s in BT_LIMITS:
+        st.markdown(f"- {s}")
 
 with tab_market:
     if view is None:
@@ -351,17 +541,23 @@ with tab_market:
 
 with tab_result:
     picked = out["picked"]
-    if len(picked) < top_n:
+    if STRICT:
+        n_tech = int(out["tech_met"].all(axis=1).sum())
+        st.info(f"文件嚴格版：{len(snapshot)} 檔中有 {n_tech} 檔符合全部 6 個技術面條件，其中 {len(picked)} 檔同時符合 7 項財務門檻。"
+                + ("" if sec_state is not None else "（SEC 歷史財報尚未建立，5 項財務門檻暫時視為未通過。）"))
+        st.subheader("符合文件全部進場條件的股票")
+    elif len(picked) < top_n:
         st.warning(f"通過全部硬性條件的股票只有 {len(picked)} 檔，少於設定的 {top_n} 檔。可參考下方「只差一項條件」的備選名單，或把部分硬性條件改為「計分」。")
     else:
         st.success(f"通過全部硬性條件並完成排名，共列出 {len(picked)} 檔。")
-    st.subheader("選股結果")
+        st.subheader("選股結果")
     st.dataframe(display_frame(picked, advice), width="stretch", hide_index=True)
     st.download_button("下載 CSV", picked.join(advice).to_csv().encode("utf-8"), file_name="screen_result.csv", mime="text/csv")
     if len(out["alternates"]):
-        st.subheader("備選：只差一項硬性條件")
+        st.subheader("備選：符合全部技術面條件，但有財務門檻未通過" if STRICT else "備選：只差一項硬性條件")
         st.dataframe(display_frame(out["alternates"], advice), width="stretch", hide_index=True)
-    st.caption("「建議」欄位的規則見「指標說明」分頁；停損僅為參考價位，非即時停損監控。")
+    st.caption("文件嚴格版不使用停損；「轉弱訊號」欄位是最新交易日出現的文件賣出訊號個數。" if STRICT
+               else "「建議」欄位的規則見「指標說明」分頁；停損僅為參考價位，非即時停損監控。")
 
 with tab_detail:
     ordered = list(picked.index) + [tk for tk in out["all"].index if tk not in picked.index]
@@ -388,37 +584,48 @@ with tab_detail:
         st.plotly_chart(stock_chart(bars, choice, p, extra, theme=dict(st.context.theme), timeframe=timeframe), width="stretch")
 
     # 3. the signals behind the advice
-    left, right = st.columns(2)
-    with left:
-        st.markdown(f"**轉強訊號（{len(a['buys'])}）**")
-        for s in a["buys"]:
-            st.markdown(f"- {s}")
-        if not a["buys"]:
-            st.caption("目前沒有轉強訊號。")
-    with right:
-        st.markdown(f"**轉弱訊號（{len(a['sells'])}）**")
-        for s in a["sells"]:
-            st.markdown(f"- {s}")
-        if not a["sells"]:
-            st.caption("目前沒有轉弱訊號。")
-    if a["unmet_hard"]:
-        st.markdown("**尚未通過的必要條件**")
-        for s in a["unmet_hard"]:
-            st.markdown(f"- {s}")
+    if STRICT:
+        if a["unmet_hard"]:
+            st.markdown("**尚未通過的必要條件**")
+            for s in a["unmet_hard"]:
+                st.markdown(f"- {s}")
+    else:
+        left, right = st.columns(2)
+        with left:
+            st.markdown(f"**轉強訊號（{len(a['buys'])}）**")
+            for s in a["buys"]:
+                st.markdown(f"- {s}")
+            if not a["buys"]:
+                st.caption("目前沒有轉強訊號。")
+        with right:
+            st.markdown(f"**轉弱訊號（{len(a['sells'])}）**")
+            for s in a["sells"]:
+                st.markdown(f"- {s}")
+            if not a["sells"]:
+                st.caption("目前沒有轉弱訊號。")
+        if a["unmet_hard"]:
+            st.markdown("**尚未通過的必要條件**")
+            for s in a["unmet_hard"]:
+                st.markdown(f"- {s}")
 
     st.subheader("財務體質")
     with st.spinner("載入年度財報…"):
         yearly = load_statements(choice)
-    st.markdown("**客戶財務門檻檢核**")
-    st.table(fund_checklist(out["all"].loc[choice], out["met"] if out["fundamentals_used"] else None, choice, t, yearly))
+    if STRICT:
+        st.markdown("**文件必要條件檢核表（6 個技術面條件 + 7 項財務門檻）**")
+        st.table(strict_checklist(out, choice, t))
+    else:
+        st.markdown("**客戶財務門檻檢核**")
+        st.table(fund_checklist(out["all"].loc[choice], out["met"] if out["fundamentals_used"] else None, choice, t, yearly))
     st.markdown("**年度趨勢（最近 5 個會計年度）**")
     table = format_yearly(yearly)
     if table is None:
         st.info("這檔股票沒有可用的年度財報資料。")
     else:
         st.table(table)
-    st.markdown("**技術面條件達成表**")
-    st.table(checklist(out, choice, t))
+    if not STRICT:
+        st.markdown("**技術面條件達成表**")
+        st.table(checklist(out, choice, t))
 
 with tab_stats:
     c1, c2 = st.columns(2)
@@ -436,54 +643,16 @@ with tab_stats:
         else:
             st.info("目前沒有硬性條件，所有股票都會進入排名。")
         fund_conditions = [c for c in CONDITIONS if c.group == FUNDAMENTAL_GROUP]
-        if fund is None:
+        if STRICT:
+            st.info("文件嚴格版：7 項財務門檻都是必要條件。其中 5 項使用 SEC 申報資料，預估成長率與 PEG 使用目前的分析師預估。")
+        elif fund is None:
             st.info("財務面條件目前沒有作用，因為財務數據尚未載入。請在左側「1. 資料」按「載入財務數據」，完成後財務面條件會自動加入計分。")
         elif all(out["effective_modes"][c.key] == OFF for c in fund_conditions):
             st.info("財務數據已載入，但 5 項財務條件都設為「不使用」。可在左側「3. 篩選條件 → 財務」改回「計分」或「硬性條件」。")
         if view is None:
             st.info("總體面條件目前沒有作用，因為總體經濟資料無法取得。")
 
-def small_font(block: str) -> None:
-    """Render an HTML block at the same font size as the data tables (the default text is larger)."""
-    css = ("<style>.small-font, .small-font th, .small-font td, .small-font li {font-size: 0.875rem; line-height: 1.5;}"
-           ".small-font table {width: 100%; table-layout: fixed; border-collapse: collapse;}"
-           ".small-font th, .small-font td {vertical-align: top; overflow-wrap: anywhere; padding: 0.4rem 0.6rem;"
-           "border-bottom: 1px solid rgba(128, 128, 128, 0.35);}"
-           ".small-font th {font-weight: 600; border-bottom-width: 2px;}"
-           ".small-font th:first-child, .small-font td:first-child {white-space: nowrap; text-align: center;}"
-           ".small-font ul {margin: 0; padding-left: 1.2rem;} .small-font li {margin-bottom: 0.35rem;}</style>")
-    st.markdown(f"{css}<div class='small-font'>{block}</div>", unsafe_allow_html=True)
-
-
-def question_table_html() -> str:
-    head = "".join(f"<th style='width:{w}'>{h}</th>" for h, w in (("#", "5%"), ("問題", "25%"), ("為什麼問", "33%"), ("建議回答", "37%")))
-    rows = "".join(
-        f"<tr><td>{i}</td><td>{html.escape(q)}</td><td>{html.escape(why)}</td><td>{html.escape(ans)}</td></tr>"
-        for i, (q, why, ans) in enumerate(QUESTIONS, 1))
-    return f"<table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table>"
-
-
-def bullet_list_html(markdown_bullets: str) -> str:
-    """'- **title**：text' lines of NOTES -> an HTML list."""
-    items = []
-    for line in markdown_bullets.strip().splitlines():
-        line = line.strip()
-        if not line.startswith("- "):
-            continue
-        body = html.escape(line[2:])
-        body = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", body)
-        items.append(f"<li>{body}</li>")
-    return "<ul>" + "".join(items) + "</ul>"
-
-
 with tab_help:
-    st.subheader("需與客戶確認的規格問題")
-    st.caption("「建議回答」是原型提出的建議，客戶確認後再調整系統。")
-    small_font(question_table_html())
-    st.divider()
-    st.subheader("原型與客戶定義的差異")
-    small_font(bullet_list_html(NOTES))
-    st.divider()
     st.subheader("技術指標（客戶文件第四節）")
     st.dataframe(pd.DataFrame(HELP_TECH), width="stretch", hide_index=True)
     st.subheader("財務與總體名詞")

@@ -65,16 +65,32 @@ def _is_annual(row: dict, kind: str) -> bool:
     return 340 <= (end - start).days <= 390
 
 
+def _json_body(r) -> dict:
+    """Parse a response as JSON, raising a descriptive error on empty/HTML bodies (SEC's edge
+    sometimes returns 200 + an HTML block page), instead of a bare JSONDecodeError."""
+    try:
+        return r.json()
+    except ValueError as exc:
+        headers = getattr(r, "headers", None) or {}
+        snippet = (getattr(r, "text", "") or "")[:120]
+        raise ValueError(f"回應不是 JSON（status {r.status_code}, content-type "
+                         f"{headers.get('Content-Type', '?')}）: {snippet!r}") from exc
+
+
 def fetch_company_facts(cik: int, session: requests.Session | None = None) -> list[dict]:
     """Annual (10-K) observations of the needed tags for one company: one row per (tag, period, filing)."""
     s = session or requests.Session()
     for attempt in range(4):
         try:
-            r = s.get(SEC_URL.format(cik=cik), headers={"User-Agent": USER_AGENT}, timeout=90)
+            r = s.get(SEC_URL.format(cik=cik),
+                      headers={"User-Agent": USER_AGENT, "Accept": "application/json"}, timeout=90)
             if r.status_code == 404:
                 return []
+            if r.status_code == 429:  # SEC fair-access rate limit
+                time.sleep(float((getattr(r, "headers", None) or {}).get("Retry-After", 10)))
+                continue
             r.raise_for_status()
-            facts = r.json().get("facts", {}).get("us-gaap", {})
+            facts = _json_body(r).get("facts", {}).get("us-gaap", {})
             break
         except Exception:
             if attempt == 3:

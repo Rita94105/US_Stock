@@ -35,21 +35,42 @@ def _norm_ticker(s) -> str:
 
 
 # --------------------------------------------------------------------------- 1. historical constituents
+def _read_json_file(path: Path):
+    """json.loads of a cache file; None when missing, empty, or corrupt (e.g. an interrupted
+    write leaves a 0-byte file, whose json.loads fails with "Expecting value: line 1 column 1")."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def _cdx_snapshots(from_year: int = 2015, to_year: int | None = None, every_months: int = 6) -> list[str]:
-    """Wayback CDX timestamps (YYYYMMDDhhmmss) of successful captures, thinned to ~every N months."""
+    """Wayback CDX timestamps (YYYYMMDDhhmmss) of successful captures, thinned to ~every N months.
+
+    archive.org sometimes answers 200 with an empty or HTML body (throttling/maintenance); that
+    is retried, and only after all attempts fails with a clear error instead of a bare
+    JSONDecodeError ("Expecting value: line 1 column 1 (char 0)")."""
     to_year = to_year or pd.Timestamp.today().year
     url = (f"{ARCHIVE}/cdx/search/cdx?url=en.wikipedia.org/wiki/List_of_S%26P_500_companies"
            f"&output=json&from={from_year}&to={to_year}&filter=statuscode:200&collapse=timestamp:6")
-    resp = requests.get(url, timeout=60)
-    resp.raise_for_status()
-    rows = resp.json()[1:]
-    picked, last = [], None
-    for r in rows:
-        d = pd.to_datetime(r[1], format="%Y%m%d%H%M%S")
-        if last is None or (d.year - last.year) * 12 + (d.month - last.month) >= every_months:
-            picked.append(r[1])
-            last = d
-    return picked
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            resp = requests.get(url, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
+            resp.raise_for_status()
+            rows = resp.json()[1:]  # empty/HTML body raises JSONDecodeError -> retried below
+            picked, last = [], None
+            for r in rows:
+                d = pd.to_datetime(r[1], format="%Y%m%d%H%M%S")
+                if last is None or (d.year - last.year) * 12 + (d.month - last.month) >= every_months:
+                    picked.append(r[1])
+                    last = d
+            return picked
+        except Exception as exc:  # HTTP errors AND non-JSON/empty bodies (JSONDecodeError)
+            last_exc = exc
+            if attempt < 3:
+                time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Wayback CDX 查詢失敗（可能被限流或維護中）：{last_exc}")
 
 
 def _parse_universe_html(text: str) -> pd.DataFrame | None:
@@ -105,8 +126,7 @@ def fetch_sp500_history(from_year: int = 2019, every_months: int = 3, force: boo
         return pd.read_csv(env, parse_dates=["from", "to"])
     if f.exists() and not force:
         hist = pd.read_csv(f, parse_dates=["from", "to"])
-        cadence = json.loads((CACHE_DIR / "sp500_history_meta.json").read_text()).get("every_months") \
-            if (CACHE_DIR / "sp500_history_meta.json").exists() else None
+        cadence = (_read_json_file(CACHE_DIR / "sp500_history_meta.json") or {}).get("every_months")
         if cadence == every_months:
             return hist
         print(f"[sp500_history] cache cadence ({cadence} months) != requested ({every_months}); rebuilding")
@@ -170,7 +190,7 @@ def load_raw_and_actions(tickers, period: str = "max", force: bool = False, max_
     Returns (raw_prices_wide, actions_wide); columns are a (ticker, field) MultiIndex."""
     CACHE_DIR.mkdir(exist_ok=True)
     pf, af, meta_f = CACHE_DIR / "raw_prices.parquet", CACHE_DIR / "raw_actions.parquet", CACHE_DIR / "raw_meta.json"
-    meta = json.loads(meta_f.read_text()) if meta_f.exists() else {}
+    meta = _read_json_file(meta_f) or {}
     tickers = sorted(set(tickers))
     same_period = meta.get("period") == period and pf.exists()
     if not force and same_period and set(tickers) <= set(meta.get("tickers", [])):

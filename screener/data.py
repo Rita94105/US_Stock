@@ -23,7 +23,10 @@ OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 
 def _read_meta(name: str) -> dict:
     f = CACHE_DIR / f"{name}_meta.json"
-    return json.loads(f.read_text()) if f.exists() else {}
+    try:
+        return json.loads(f.read_text()) if f.exists() else {}
+    except ValueError:  # empty/corrupt file (e.g. interrupted write) -> treat as no meta
+        return {}
 
 
 def _write_meta(name: str, meta: dict) -> None:

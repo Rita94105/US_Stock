@@ -25,7 +25,7 @@ from screener.indicators import IndicatorParams, build_snapshot
 from screener.market import STAGE_SECTORS, VERDICT_ICON, assess_market, load_macro, load_vix
 from screener.screen import (CONDITIONS, DEFAULT_WEIGHTS, FUNDAMENTAL_GROUP, GROUPS, HARD, MACRO_GROUP, MODES, OFF,
                              SCORE, Thresholds, checklist, run_screen)
-from screener.sec_fundamentals import ensure_fund_steps, latest_fund_state
+from screener.sec_fundamentals import STEPS_FILE, ensure_fund_steps, latest_fund_state
 from screener.strict_rules import (FUND_LABELS, latest_sell_events, run_strict_screen, strict_advise_all,
                                    strict_checklist)
 
@@ -440,10 +440,13 @@ with st.sidebar:
         if st.button("下載 SEC 歷史財報（約 5 分鐘，只需做一次）"):
             with st.spinner("下載並整理 SEC 公開財報…"):
                 try:
-                    ensure_fund_steps(fetch_sp500_history(), progress=progress)
+                    if not STEPS_FILE.exists():  # steps cached -> no need to re-fetch the constituent history
+                        ensure_fund_steps(fetch_sp500_history(), progress=progress)
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"無法下載 SEC 財報：{exc}")
+                    st.error(f"無法下載 SEC 財報：{exc}\n\n"
+                             "若是 SEC 或 Internet Archive 暫時限流，稍等一兩分鐘後再按一次即可；"
+                             "已成功下載的公司資料會保留在 .cache，不會重複下載。")
 
     # -------------------------------------------------------------------------- parameters
     st.header("2. 指標參數")
@@ -531,7 +534,6 @@ if fund is not None:
 sec_state = None
 if STRICT:
     from pathlib import Path
-    from screener.sec_fundamentals import STEPS_FILE
     if STEPS_FILE.exists():
         sec_state = latest_fund_state(pd.read_parquet(STEPS_FILE), prices[BENCHMARK].index[-1])
         if sec_state.empty:

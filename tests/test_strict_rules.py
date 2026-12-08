@@ -351,3 +351,47 @@ class TestSecFundamentals:
 
         rows = sf.fetch_company_facts(1, S())
         assert len(rows) == 1 and rows[0]["val"] == 10.0 and rows[0]["metric"] == "net_income"
+
+    def test_non_json_body_retries_then_raises_descriptive_error(self, monkeypatch):
+        # SEC's edge can return 200 + an HTML block page; must not surface as a bare
+        # JSONDecodeError ("Expecting value: line 1 column 1 (char 0)")
+        calls = {"n": 0}
+
+        class R:
+            status_code, text = 200, "<html>Access Denied</html>"
+            headers = {"Content-Type": "text/html"}
+
+            def raise_for_status(self): pass
+            def json(self): raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+        class S:
+            def get(self, *a, **k):
+                calls["n"] += 1
+                return R()
+
+        monkeypatch.setattr(sf.time, "sleep", lambda s: None)
+        with pytest.raises(ValueError, match="回應不是 JSON"):
+            sf.fetch_company_facts(1, S())
+        assert calls["n"] == 4  # retried, then raised
+
+    def test_429_waits_for_retry_after_then_succeeds(self, monkeypatch):
+        payload = {"facts": {"us-gaap": {}}}
+        states = ["429", "ok"]
+
+        class R429:
+            status_code, headers = 429, {"Retry-After": "0.01"}
+
+        class R200:
+            status_code = 200
+
+            def raise_for_status(self): pass
+            def json(self): return payload
+
+        class S:
+            def get(self, *a, **k):
+                return R429() if states.pop(0) == "429" else R200()
+
+        slept = []
+        monkeypatch.setattr(sf.time, "sleep", lambda s: slept.append(s))
+        assert sf.fetch_company_facts(1, S()) == []
+        assert slept and slept[0] == 0.01  # honored Retry-After instead of the generic backoff

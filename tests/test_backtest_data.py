@@ -108,6 +108,51 @@ class TestUniverse:
         hist = bd.fetch_sp500_history()
         assert hist.iloc[0]["ticker"] == "X"
 
+    def test_cdx_parses_valid_rows(self, monkeypatch):
+        rows = [["urlkey", "timestamp", "original"],
+                ["k", "20200101000000", "u"], ["k", "20210601000000", "u"]]
+
+        class R:
+            status_code, text = 200, "[...]"
+            def raise_for_status(self): pass
+            def json(self): return rows
+
+        monkeypatch.setattr(bd.requests, "get", lambda *a, **k: R())
+        assert bd._cdx_snapshots(every_months=6) == ["20200101000000", "20210601000000"]
+
+    def test_cdx_retries_and_raises_clear_error_on_non_json_body(self, monkeypatch):
+        # archive.org throttling can return 200 with an empty/HTML body; must NOT surface as a
+        # bare JSONDecodeError ("Expecting value: line 1 column 1 (char 0)")
+        class R:
+            status_code, text, headers = 200, "<html>throttled</html>", {"Content-Type": "text/html"}
+            def raise_for_status(self): pass
+            def json(self): raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+        monkeypatch.setattr(bd.requests, "get", lambda *a, **k: R())
+        monkeypatch.setattr(bd.time, "sleep", lambda s: None)
+        with pytest.raises(RuntimeError, match="Wayback CDX"):
+            bd._cdx_snapshots()
+
+    def test_corrupt_history_meta_triggers_rebuild_not_crash(self, tmp_path, monkeypatch):
+        # an interrupted write can leave sp500_history_meta.json empty; json.loads("") would raise
+        # JSONDecodeError - treat it as "no meta" and rebuild instead
+        monkeypatch.setattr(bd, "CACHE_DIR", tmp_path)
+        pd.DataFrame({"ticker": ["AAA"], "from": ["2020-01-01"], "to": ["2021-01-01"], "cik": [1]}
+                     ).to_csv(tmp_path / "sp500_history.csv", index=False)
+        (tmp_path / "sp500_history_meta.json").write_text("")
+        monkeypatch.setattr(bd, "_cdx_snapshots", lambda *a, **kw: ["20200101000000"])
+        monkeypatch.setattr(bd, "_fetch_snapshot",
+                            lambda ts: (pd.Timestamp("2020-01-01"), pd.DataFrame({"ticker": ["AAA"]})))
+
+        class R:
+            text = "<table><tr><th>Symbol</th></tr><tr><td>AAA</td></tr></table>"
+            def raise_for_status(self): pass
+
+        monkeypatch.setattr(bd.requests, "get", lambda *a, **k: R())
+        hist = bd.fetch_sp500_history()
+        assert hist.iloc[0]["ticker"] == "AAA"
+        assert json.loads((tmp_path / "sp500_history_meta.json").read_text())["every_months"] == 3
+
 
 class TestLoadBacktestPrices:
     def test_adjusts_and_includes_spy(self, monkeypatch):

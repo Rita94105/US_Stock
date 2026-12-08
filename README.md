@@ -18,7 +18,7 @@ streamlit run app.py
 
 | 分頁 | 內容 |
 |---|---|
-| 回測結果說明 | 結論、採用的驗收標準與達成情況、兩種規則版本的差異、測試結果、需要客戶決定的問題與採用的預設值（內容整理自 `CLIENT_REPORT_BACKTEST.md`）|
+| 回測結果說明 | 結論、採用的驗收標準與達成情況、兩種規則版本的差異、測試結果、兩種版本為什麼輸給 SPY（總落差拆解與逐條件消融）、需要客戶決定的問題與採用的預設值（內容整理自 `CLIENT_REPORT_BACKTEST.md`）|
 | 大盤環境 | 依 SPY 與 200 日均線、利率方向、殖利率曲線、通膨、流動性、VIX 判斷順風／中性／逆風；顯示景氣階段（美林時鐘）、順風產業、建議總持股比例與市場廣度 |
 | 選股結果 | 通過硬性條件的股票依總分排名，並列出每檔的買賣建議、轉弱訊號數與停損參考價；不足設定的檔數時另列「只差一項條件」的備選名單；可下載 CSV |
 | 個股詳情 | 先顯示投資建議（建議、理由、參考價位、其他提醒），接著是全寬的 K 線圖（可切換日線、週線、月線、季線、年線，並標示每一根 K 棒代表的時間與顯示區間），再列出轉強與轉弱訊號，最後是財務體質：客戶財務門檻檢核、最近 5 個會計年度的財務趨勢、技術面條件達成表 |
@@ -68,12 +68,13 @@ streamlit run app.py
 - VPVR 以固定回看天數計算（預設 252 個交易日），因為「可視範圍」會隨圖表縮放而改變。股票大漲後，VAL 可能遠低於現價。
 - Coppock 曲線以日線計算，原始設計是月線。
 - K 線圖的週線、月線、季線、年線是將該股票的每日價格合併而成，技術指標也以合併後的資料計算；選股與買賣建議仍以日線計算。年線通常只有十幾到二十幾根，資料不足時只顯示 K 線與成交量。
-- 尚未實作：回測、部位管理、護城河等定性分析。
+- 尚未實作：部位管理、護城河等定性分析。回測已實作，見下方「回測與歸因分析」。
 
 ## 資料來源與更新頻率
 
-- 股票池：Wikipedia 的 S&P 500 現行成分股。回測時需改用歷史成分股，否則會高估績效。
+- 股票池：篩選器使用 Wikipedia 的 S&P 500 現行成分股；回測改用每季的歷史成分股名單（`screener/backtest_data.py` 從 Wayback Machine 重建），避免只用現行名單而高估績效。
 - 價格與財務：Yahoo Finance（透過 `yfinance`，非官方介面）。
+- 歷史財報：美國 SEC 的公開財報（EDGAR XBRL），以申報日期為準，用於文件嚴格版的 5 項財務門檻。
 - 總體經濟：聖路易聯準銀行的 FRED 公開資料（10 年與 2 年期公債殖利率、聯邦基金利率、CPI、聯準會資產負債表、工業生產指數）。
 
 **不建議每 5 分鐘重新下載全部價格。** Yahoo 的非官方介面沒有保證的額度，請求過多會被暫時封鎖（HTTP 429）。而且這個策略使用日線，價格只在收盤後改變一次，盤中重複下載沒有意義。建議的做法：
@@ -93,30 +94,76 @@ python audit/run_audit.py                         # 稽核現有 .cache（唯讀
 python audit/run_audit.py --fresh                 # 先重新下載乾淨資料再稽核（需網路）
 ```
 
-## 回測（point-in-time）
+## 回測與歸因分析
 
-見 `VALIDATION_PLAN.md` 階段 3。資料準備（歷史成分股 + 未調整價格自行調整）在 `screener/backtest_data.py`，回測引擎在 `backtest.py`：
+所有回測都是 point-in-time：每一個決策只用決策當天收盤前已經知道的資料（當時的成分股、只用當時已知事件調整的價格、以申報日為準的財報），決策後的下一個交易日開盤才成交。
+
+**回測結論：原型版與文件嚴格版在 2021–2026 都沒有勝過買入持有 SPY。** 完整說明見 `CLIENT_REPORT_BACKTEST.md`（給客戶看的版本）與 `VALIDATION_PLAN.md`（技術細節與驗收標準）。
+
+### 怎麼跑
 
 ```bash
-python backtest.py --start 2021-01-01 --universe sp500 --run-name base   # 單一版本
-python experiments.py                                                  # 全部實驗與統計檢定（約 17 分鐘）
-python strict_backtest.py                                              # 依原始文件嚴格條件的 8 個事先指定版本
+# 1. 單一版本：原型版預設規則
+python backtest.py --start 2021-01-01 --universe sp500 --run-name base
+
+# 2. 原型版的完整實驗：29 個逐項比較 + 54 個組合、前後段驗證、統計檢定（約 17 分鐘）
+python experiments.py
+
+# 3. 文件嚴格版：8 個事先指定的版本（賣出規則 × 執行頻率 × 財務條件）
+python strict_backtest.py
+
+# 4. 原型版為什麼輸給 SPY：總落差拆解、逐條件消融、出場原因、條件鑑別力（約 5 分鐘）
+python ablation.py
+
+# 5. 文件嚴格版為什麼輸給 SPY：總落差拆解、進場條件消融、賣出訊號歸因（約 3 分鐘）
+python strict_ablation.py
 ```
 
-結果輸出到 `backtest/output/`。**回測結論：原型版與文件嚴格版在 2021–2026 都沒有勝過買入持有 SPY**，詳見 `VALIDATION_PLAN.md`。
+第一次執行會下載約 600 檔股票的完整歷史價格（數分鐘），之後使用 `.cache/` 裡的快取。上述腳本可加 `--start 2024-01-01` 指定起始日；`backtest.py` 另有 `--rebalance`、`--regime`、`--fee`、`--no-stop` 等參數，可用 `--help` 查看。
+
+### 各類分析在做什麼
+
+| 問題 | 用哪支腳本 | 結果位置 |
+|---|---|---|
+| 這套規則的報酬勝過 SPY 嗎？ | `backtest.py`、`experiments.py`、`strict_backtest.py` | `backtest/output/<run-name>/`、`backtest/output/experiments/`、`backtest/output/strict/` |
+| 換一個設定，結果會變好嗎？ | `experiments.py`（原型版） | `backtest/output/experiments/results.csv` |
+| 為什麼輸給 SPY？落差有多少來自現金、選股、交易成本？ | `ablation.py`（原型版）、`strict_ablation.py`（文件嚴格版） | `backtest/output/ablation/`、`backtest/output/strict_ablation/` |
+| 拿掉某一個條件會怎樣？ | 同上（逐條件消融） | 同上的 `condition_ablation.csv`、`entry_ablation.csv` |
+| 哪一個賣出原因造成虧損？賣出之後股價怎麼走？ | 同上 | 同上的 `exit_*.csv`、`post_exit_*.csv` |
+| 條件有沒有分辨能力（通過的股票之後真的漲得比較多嗎）？ | 同上 | 同上的 `condition_power.csv` |
+
+每個歸因分析的資料夾都有一份 `report.md`（所有表格與說明）與 `summary.json`（主要數字）。
+
+歸因分析（`ablation.py`、`strict_ablation.py`）只解釋已經發生的結果，不挑選新的設定。消融出來的版本是在同一批已經看過的資料上額外測試的，不可以直接挑一個來採用；要採用需用新資料驗證（見 `VALIDATION_PLAN.md` 階段 4）。
 
 ## 程式結構
 
 ```
-app.py                  Streamlit 介面
-screener/data.py        資料下載與快取（股票池、價格、財務、年度財報）
-screener/market.py      大盤環境判斷（總體經濟指標、美林時鐘）
-screener/indicators.py  技術指標、成交量分布、個股快照
-screener/screen.py      條件定義與篩選／計分引擎
-screener/advice.py      買賣建議（轉強與轉弱訊號、停損參考）
-screener/finance.py     財務門檻檢核與年度趨勢
-screener/charts.py      Plotly 個股圖表
-tests/                  pytest 單元測試（tests/refimpl.py 為獨立第二版指標實作）
-audit/                  資料稽核腳本，輸出到 audit/output/
-VALIDATION_PLAN.md      驗證計畫與階段 0 驗收標準
+app.py                        Streamlit 介面（「回測結果說明」分頁的內容是 BT_* 常數清單，數字整理自 CLIENT_REPORT_BACKTEST.md）
+CLIENT_REPORT_BACKTEST.md     回測結果說明（給客戶看的版本：結論、驗收標準、兩種版本的規則與結果、為什麼輸給 SPY）
+VALIDATION_PLAN.md            驗證計畫：驗收標準、單元測試、資料稽核、各階段回測的技術細節與結果
+ablation.py                   原型版歸因分析：總落差拆解、逐條件消融、出場原因、條件鑑別力
+strict_ablation.py            文件嚴格版歸因分析：總落差拆解、進場條件消融、賣出訊號歸因
+
+screener/                     篩選器與回測共用的核心
+  data.py                     資料下載與快取（現行股票池、價格、Yahoo 財務、年度財報）
+  backtest_data.py            回測用資料：歷史成分股（Wayback 重建）、未調整價格與公司事件的 point-in-time 調整
+  sec_fundamentals.py         SEC 歷史財報（EDGAR XBRL），以申報日為準的 5 項財務門檻
+  indicators.py               技術指標、成交量分布、個股快照
+  market.py                   大盤環境判斷（總體經濟指標、美林時鐘）
+  screen.py                   原型版的條件定義與篩選／計分引擎
+  strict_rules.py             文件嚴格版的進場條件、14 個賣出訊號（轉變時點）與篩選
+  advice.py                   原型版的買賣建議（轉強與轉弱狀態、停損參考）
+  finance.py                  財務門檻檢核與年度趨勢
+  display.py                  畫面上的結果表格欄位
+  charts.py                   Plotly 個股圖表
+
+backtest.py                   回測引擎與單一版本的命令列入口
+experiments.py                原型版的完整實驗：逐項比較、組合實驗、前後段驗證、統計檢定
+strict_backtest.py            文件嚴格版的 8 個事先指定版本
+
+tests/                        pytest 單元測試（tests/refimpl.py 為獨立第二版指標實作）
+audit/                        資料稽核腳本，輸出到 audit/output/
+backtest/output/              回測與歸因分析的輸出（不納入版本控制）
+.cache/                       下載的價格、財報與計算結果的快取（不納入版本控制）
 ```

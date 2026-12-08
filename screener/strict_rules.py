@@ -13,6 +13,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
+from typing import Callable
 
 from .screen import CONDITIONS, DEFAULT_WEIGHTS, SCORE, Thresholds, run_screen
 
@@ -47,6 +48,17 @@ STRICT_LABELS = {
 
 def strict_passed(snap: pd.DataFrame, t: Thresholds) -> pd.Series:
     return strict_conditions(snap, t).all(axis=1)
+
+
+def strict_passed_except(exclude=()) -> Callable:
+    """`strict_passed` with the listed entry conditions ignored. For ablation diagnostics only
+    (what does one condition add on top of the other five); it is not a rule variant to adopt."""
+    exclude = set(exclude)
+
+    def fn(snap: pd.DataFrame, t: Thresholds) -> pd.Series:
+        met = strict_conditions(snap, t)
+        return met[[k for k in met.columns if k not in exclude]].all(axis=1)
+    return fn
 
 
 def rank_scores(snap: pd.DataFrame, t: Thresholds, weights: dict | None = None) -> pd.Series:

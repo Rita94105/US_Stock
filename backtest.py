@@ -257,12 +257,14 @@ def run_backtest(prices: dict, hist: pd.DataFrame, start, end, top_n: int = 15,
                  weights: dict | None = None, fee: float = 0.001, slippage: float = 0.0005,
                  use_stop: bool = True, rebalance: str = "weekly", snapshot_fn=None,
                  regime_fn=None, strict: bool = False, sell_rule: str = "state2",
-                 events: pd.DataFrame | None = None, fund_pass_fn=None) -> dict:
+                 events: pd.DataFrame | None = None, fund_pass_fn=None, strict_pass_fn=None) -> dict:
     """strict=True runs the document-faithful rules: entry only when every strict condition
     holds (plus the point-in-time financial thresholds when `fund_pass_fn` is given), positions
     are kept until a sell *event* (`events`, one bool column per signal) fires under `sell_rule`
     ("event_any" = one event, "event_two" = two on the same day), and each new position is sized
-    at 1/top_n of equity (so fewer qualifying names simply means more cash)."""
+    at 1/top_n of equity (so fewer qualifying names simply means more cash).
+    `strict_pass_fn(snap, th) -> bool Series` replaces strict_passed; only for ablation
+    diagnostics (dropping entry conditions one at a time), the default is the full rule."""
     p = p or IndicatorParams()
     th = th or Thresholds()
     ap = ap or AdviceParams()
@@ -397,7 +399,7 @@ def run_backtest(prices: dict, hist: pd.DataFrame, start, end, top_n: int = 15,
                     n_universe = len(snap)
                     if fund_pass_fn is not None:      # point-in-time financial thresholds
                         snap = snap[snap.index.isin(fund_pass_fn(d))]
-                    passed = snap[strict_passed(snap, th)]
+                    passed = snap[(strict_pass_fn or strict_passed)(snap, th)]
                     score = rank_scores(passed, th, weights) if len(passed) else pd.Series(dtype=float)
                     score = score.dropna().sort_values(ascending=False)
                     occupied = set(pos) - set(pending_sells)   # slots taken after tomorrow's sells

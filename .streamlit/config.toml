@@ -1,0 +1,16 @@
+# Production-safe Streamlit config.
+#
+# On Streamlit Community Cloud the repo is mounted read-only (e.g. /mount/src)
+# and its files are rewritten on every deploy. The default file watcher then
+# sees "changes", evicts the app's own modules (screener.*) from sys.modules
+# and triggers a reload ("Updated app!"). If that eviction lands while another
+# session's script thread is mid-import, Python 3.14's importlib crashes with
+#   KeyError: 'screener.strict_rules'            (sys.modules.pop in _load_unlocked)
+#   AttributeError: 'NoneType' ... '__dict__'    (dataclass resolving string annotations)
+# Turning the watcher off removes that whole class of failures; code changes on
+# Cloud always come with a fresh container/redeploy anyway.
+#
+# Local development: hot-reload is still available by overriding on the CLI:
+#   streamlit run app.py --server.fileWatcherType=auto
+[server]
+fileWatcherType = "none"

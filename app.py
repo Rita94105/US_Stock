@@ -437,8 +437,13 @@ with st.sidebar:
     sec_fund = None
     if STRICT:
         st.subheader("SEC 歷史財報（文件嚴格版的財務門檻）")
+        if STEPS_FILE.exists():
+            cached_steps = pd.read_parquet(STEPS_FILE)
+            if len(cached_steps):
+                st.success(f"SEC 財報：已建立 {cached_steps['ticker'].nunique()} 檔公司、"
+                           f"{len(cached_steps)} 個申報時點的財務門檻資料（快取於 .cache，重開機仍在）")
         if st.button("下載 SEC 歷史財報（約 5 分鐘，只需做一次）"):
-            with st.spinner("下載並整理 SEC 公開財報…"):
+            with st.spinner("下載並整理 SEC 公開財報…（進度見上方進度條）"):
                 try:
                     if not STEPS_FILE.exists():  # steps cached -> no need to re-fetch the constituent history
                         ensure_fund_steps(fetch_sp500_history(), progress=progress)

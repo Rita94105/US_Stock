@@ -374,6 +374,23 @@ class TestSecFundamentals:
             sf.fetch_company_facts(1, S())
         assert calls["n"] == 4  # retried, then raised
 
+    def test_download_reports_progress_and_caches(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sf, "FACTS_FILE", tmp_path / "facts.parquet")
+        monkeypatch.setattr(sf.time, "sleep", lambda s: None)
+        monkeypatch.setattr(sf, "fetch_company_facts", lambda cik, session=None: [{
+            "cik": cik, "metric": "net_income", "tag": "NetIncomeLoss",
+            "end": "2025-09-30", "val": 1.0, "filed": "2025-11-01", "fy": 2025}])
+        calls = []
+
+        class P:
+            def progress(self, value, text=""):
+                calls.append(value)
+
+        hist = pd.DataFrame({"ticker": ["A", "B", "C"], "cik": [1, 2, 3]})
+        facts = sf.download_sec_funds(hist, progress=P())
+        assert len(facts) == 3 and (tmp_path / "facts.parquet").exists()
+        assert calls and calls[-1] == 100  # progress bar reaches 100% at the end
+
     def test_429_waits_for_retry_after_then_succeeds(self, monkeypatch):
         payload = {"facts": {"us-gaap": {}}}
         states = ["429", "ok"]

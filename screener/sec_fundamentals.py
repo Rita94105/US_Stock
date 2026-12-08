@@ -114,8 +114,9 @@ def fetch_company_facts(cik: int, session: requests.Session | None = None) -> li
     return out
 
 
-def download_sec_funds(hist: pd.DataFrame, force: bool = False, max_workers: int = 4) -> pd.DataFrame:
-    """Download and cache the annual facts of every company in `hist` that has a CIK."""
+def download_sec_funds(hist: pd.DataFrame, force: bool = False, max_workers: int = 4, progress=None) -> pd.DataFrame:
+    """Download and cache the annual facts of every company in `hist` that has a CIK.
+    `progress` (optional) is a streamlit-like bar: progress.progress(0-100, text=...)."""
     if FACTS_FILE.exists() and not force:
         old = pd.read_parquet(FACTS_FILE)
         missing = set(hist["cik"].dropna().astype(int)) - set(old["cik"].unique())
@@ -146,6 +147,10 @@ def download_sec_funds(hist: pd.DataFrame, force: bool = False, max_workers: int
         for i, _ in enumerate(pool.map(one, todo)):
             if (i + 1) % 50 == 0:
                 print(f"  [sec] {i + 1}/{len(todo)}", flush=True)
+            if progress is not None and todo and ((i + 1) % 10 == 0 or i + 1 == len(todo)):
+                progress.progress(min(100 * (i + 1) // len(todo), 100), text=f"SEC 財報：{i + 1}/{len(todo)} 檔公司")
+    if progress is not None:
+        progress.progress(100, text="SEC 財報下載完成")
     new = pd.DataFrame(rows)
     if len(new):
         new["end"], new["filed"] = pd.to_datetime(new["end"]), pd.to_datetime(new["filed"])
@@ -258,9 +263,11 @@ def ensure_fund_steps(hist: pd.DataFrame, progress=None) -> pd.DataFrame:
     """Build (download if needed) the cached point-in-time fundamental table."""
     if STEPS_FILE.exists():
         return pd.read_parquet(STEPS_FILE)
-    facts = download_sec_funds(hist, force=False)
+    facts = download_sec_funds(hist, force=False, progress=progress)
     ciks = hist.dropna(subset=["cik"]).set_index("ticker")["cik"]
     steps = build_fundamental_steps(facts, ciks)
     STEPS_FILE.parent.mkdir(exist_ok=True)
     steps.to_parquet(STEPS_FILE)
+    if progress is not None:
+        progress.progress(100, text="SEC 財務門檻整理完成")
     return steps
